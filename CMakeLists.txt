@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ranvier VERSION 2.3.0)
+project(ranvier VERSION 2.3.1)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -1648,6 +1648,22 @@ if(Seastar_FOUND)
       GTest::gtest
     )
     gtest_discover_tests(worker_affinity_test)
+
+    # read_with_deadline() Test (BACKLOG section 31)
+    # Boots a 1-shard reactor and times out reads on a silent loopback peer,
+    # destroying the connection each time. Its value is highest under
+    # `make sanitize-test`. Like the two tests above it provides its own main()
+    # and does NOT link GTest::gtest_main.
+    add_executable(deadline_read_test
+      tests/unit/deadline_read_test.cpp
+    )
+    target_include_directories(deadline_read_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(deadline_read_test
+      PRIVATE
+      Seastar::seastar
+      GTest::gtest
+    )
+    gtest_discover_tests(deadline_read_test)
 endif()
 
 # Aggregate target that depends on every *_test executable. Lets CI build only

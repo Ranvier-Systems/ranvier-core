@@ -6,6 +6,7 @@
 
 #include "alignment_prober.hpp"
 
+#include "deadline_read.hpp"
 #include "logging.hpp"
 #include "request_rewriter.hpp"
 #include "router_service.hpp"
@@ -255,7 +256,8 @@ AlignmentProber::post_tokenize(socket_address addr) {
         co_await out.flush();
         // Rule #4: bounded read; a response past the cap is not a probe answer.
         while (raw.size() <= alignment_probe::kMaxResponseBytes) {
-            auto buf = co_await with_timeout(deadline, in.read());
+            auto buf = co_await read_with_deadline(
+                &conn, &in, deadline, "timed out reading /tokenize");
             if (buf.empty()) break;  // EOF (Connection: close)
             raw.append(buf.get(), buf.size());
         }

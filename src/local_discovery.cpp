@@ -2,6 +2,8 @@
 
 #include "local_discovery.hpp"
 
+#include "deadline_read.hpp"
+
 #include <fmt/format.h>
 
 #include <rapidjson/document.h>
@@ -132,7 +134,8 @@ seastar::future<std::optional<seastar::sstring>> LocalDiscoveryService::http_get
             static constexpr size_t MAX_RESPONSE_SIZE = 65536;  // 64KB limit (Rule #4)
 
             while (response_data.size() < MAX_RESPONSE_SIZE) {
-                auto buf = co_await seastar::with_timeout(deadline, in.read());
+                auto buf = co_await read_with_deadline(
+                    &conn, &in, deadline, "timed out reading the probe response");
                 if (buf.empty()) break;  // EOF
                 response_data.append(buf.get(), buf.size());
             }

@@ -20,11 +20,12 @@ Start Ranvier with Docker:
 
 ```bash
 docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 \
-  ghcr.io/ranvier-systems/ranvier:2.3.0
+  ghcr.io/ranvier-systems/ranvier:2.3.1
 ```
 
-`2.3.0` is the latest release (2026-12-26). The `:latest` tag tracks `main`, which carries
-unreleased changes; read [CHANGELOG → Unreleased](CHANGELOG.md#unreleased) before using it.
+`2.3.1` is the latest release (2026-12-26): 2.3.0 plus one memory-safety fix. The `:latest` tag
+tracks `main`, which carries unreleased changes; read
+[CHANGELOG → Unreleased](CHANGELOG.md#unreleased) before using it.
 Upgrading from 2.2.0 changes no routing default; see
 [CHANGELOG → 2.3.0 → Upgrade notes](CHANGELOG.md#230---2026-12-26). From 2.1.0, five changed; read the
 [2.2.0 upgrade notes](CHANGELOG.md#220---2026-10-06) as well.
@@ -174,7 +175,7 @@ See the [Benchmark Guide](docs/benchmarks/benchmark-guide-8xA100.md) for methodo
 - Routing defaults that read the node's live in-flight count, divert only at twice the mean, and place new prefixes least-loaded with cluster-wide convergence; measured in [Benchmark Results](#benchmark-results)
 - A unified weighted route scorer replacing the sequential override chain, with per-signal weights
 - Gateway API Inference Extension Endpoint-Picker mode (build-gated, off by default), with an integration test and an overhead microbenchmark
-- Native vLLM KV-event subscriber: verified residency, route materialization and replay (opt-in; does not work with vLLM's default event format, use 2.3.0)
+- Native vLLM KV-event subscriber: verified residency, route materialization and replay (opt-in; does not work with vLLM's default event format, use 2.3.0 or later)
 - Disaggregated prefill/decode pool roles (opt-in, not yet exercised on GPU hardware)
 - Embeddability seams: request-admission policy, usage-ledger sink, response-side usage accounting, OpenTelemetry GenAI semantic conventions
 - Kimi (Moonshot) chat-template support with a tokenizer-parity harness (not yet exercised on GPU hardware)
@@ -301,7 +302,7 @@ Pre-built images are available on GitHub Container Registry (linux/amd64, linux/
 
 ```bash
 # Pull the latest release
-docker pull ghcr.io/ranvier-systems/ranvier:2.3.0
+docker pull ghcr.io/ranvier-systems/ranvier:2.3.1
 
 # Pull whatever is on main (unreleased; see CHANGELOG → Unreleased)
 docker pull ghcr.io/ranvier-systems/ranvier:latest
@@ -310,7 +311,7 @@ docker pull ghcr.io/ranvier-systems/ranvier:latest
 docker pull ghcr.io/ranvier-systems/ranvier:sha-abc1234
 
 # Run with required IPC_LOCK capability
-docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 ghcr.io/ranvier-systems/ranvier:2.3.0
+docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 ghcr.io/ranvier-systems/ranvier:2.3.1
 ```
 
 Build from source (optional):
@@ -393,7 +394,7 @@ See [Kubernetes Deployment Guide](docs/deployment/kubernetes.md) for detailed co
 
 ## Project status
 
-- **Latest release:** 2.3.0 (2026-12-26), on the [Releases page](https://github.com/Ranvier-Systems/ranvier-core/releases) and in [CHANGELOG.md](CHANGELOG.md). `main` carries unreleased work.
+- **Latest release:** 2.3.1 (2026-12-26), on the [Releases page](https://github.com/Ranvier-Systems/ranvier-core/releases) and in [CHANGELOG.md](CHANGELOG.md). `main` carries unreleased work.
 - **Maintainer:** one, part-time. Issues and pull requests are welcome; expect a response within a week rather than a day. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Security:** see [SECURITY.md](SECURITY.md) for how to report a vulnerability and for the known hardening gaps. In short: backend connections are not yet encrypted, so terminate TLS in front of Ranvier, and do not expose the metrics/admin port publicly.
 - **Provenance:** a large share of this codebase was written with AI coding agents working under the maintainer's direction and review. Every change goes through the same CI (unit tests, sanitizers, fuzzers) and the Seastar rules in `.dev-context/claude-context.md`, and contributions are held to the same bar whether or not an agent helped write them.

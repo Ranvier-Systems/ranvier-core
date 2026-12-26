@@ -2,6 +2,7 @@
 #include "agent_registry.hpp"
 #include "boundary_detector.hpp"
 #include "cache_event_parser.hpp"
+#include "deadline_read.hpp"
 #include "logging.hpp"
 #include "parse_utils.hpp"
 #include "reactor_shard_count.hpp"
@@ -974,8 +975,10 @@ future<> HttpController::stream_backend_response(
         temporary_buffer<char> chunk;
 
         try {
-            auto read_future = with_request_timeout(
-                read_deadline, bundle->in.read(), "stream_chunk");
+            // Cancels the read at the deadline, so none is pending when the
+            // bundle is dropped (deadline_read.hpp).
+            auto read_future = read_with_deadline(
+                &bundle->fd, &bundle->in, read_deadline, "stream_chunk");
             chunk = co_await std::move(read_future).handle_exception([&](auto ep) {
                 // Check for connection errors first
                 auto err_type = classify_connection_error(ep);

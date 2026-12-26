@@ -1,4 +1,5 @@
 #include "health_service.hpp"
+#include "deadline_read.hpp"
 #include "logging.hpp"
 #include "prometheus_parser.hpp"
 #include "router_service.hpp"
@@ -371,7 +372,8 @@ HealthService::scrape_vllm_metrics(socket_address addr) {
 
             // 3. Read response with deadline (Rule #4: bounded at 128KB)
             while (response_data.size() < METRICS_MAX_RESPONSE_SIZE) {
-                auto buf = co_await with_timeout(deadline, in.read());
+                auto buf = co_await read_with_deadline(
+                    &conn, &in, deadline, "timed out reading /metrics");
                 if (buf.empty()) break;  // EOF
                 response_data.append(buf.get(), buf.size());
             }

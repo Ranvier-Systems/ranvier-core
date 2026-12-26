@@ -47,12 +47,15 @@ Test-only knobs (all default to off so the happy path is unchanged):
     - ``MOCK_GPU_CACHE_USAGE`` env var: initial usage fraction (0.0-1.0).
     - ``POST /admin/cache-usage?perc=N``: update the reported usage at runtime
       (residency = 1 - usage; high usage makes this backend look cache-cold).
+    - ``POST /admin/metrics-mode?mode=ok|hang``: hang accepts the scrape and
+      never answers it.
 
 * Alignment probe target (BACKLOG section 30)
     - ``POST /tokenize`` answers like vLLM's (``{"count", "max_model_len",
       "tokens"}``) with ids no real conversation tokenizes to (all zeros), so
-      Ranvier's probe reads it as misaligned; or 404, read as unsupported.
-    - ``POST /admin/tokenize-mode?mode=ids|404`` switches between the two.
+      Ranvier's probe reads it as misaligned; or 404, read as unsupported; or
+      it accepts the request and never answers (hang).
+    - ``POST /admin/tokenize-mode?mode=ids|404|hang`` switches between them.
 
 * Native KV-event stream (BACKLOG section 30; needs pyzmq)
     - ``MOCK_KV_EVENTS_PORT`` env var: bind a ZMQ PUB socket on that port
@@ -137,9 +140,16 @@ TIMEOUT_FAILURE_SLEEP_S = 60.0
 # Alignment probe target (BACKLOG section 30). All-zero ids: no real
 # conversation tokenizes to them, so the probe is guaranteed to read the
 # backend as misaligned at token 0. "404" makes /tokenize unsupported.
-VALID_TOKENIZE_MODES = frozenset({"ids", "404"})
+VALID_TOKENIZE_MODES = frozenset({"ids", "404", "hang"})
 _tokenize_mode = "ids"
 TOKENIZE_IDS = [0] * 256
+
+VALID_METRICS_MODES = frozenset({"ok", "hang"})
+_metrics_mode = "ok"
+
+# How long a hung /tokenize or /metrics holds the connection open and silent:
+# past Ranvier's 2 s probe and 200 ms scrape deadlines (BACKLOG section 31).
+HANG_SLEEP_S = 10.0
 
 KV_EVENTS_PORT = int(os.environ.get("MOCK_KV_EVENTS_PORT", "0") or "0")
 
@@ -323,6 +333,8 @@ class MockBackendHandler(BaseHTTPRequestHandler):
             self._handle_tokenize()
         elif parsed.path == "/admin/tokenize-mode":
             self._handle_admin_tokenize_mode()
+        elif parsed.path == "/admin/metrics-mode":
+            self._handle_admin_metrics_mode()
         elif parsed.path == "/admin/kv-events":
             self._handle_admin_kv_events()
         else:
@@ -334,12 +346,15 @@ class MockBackendHandler(BaseHTTPRequestHandler):
     # ---- alignment probe target (BACKLOG section 30) --------------------------
 
     def _handle_tokenize(self):
-        """POST /tokenize: vLLM-shaped ids that cannot match, or 404."""
+        """POST /tokenize: vLLM-shaped ids that cannot match, 404, or no answer."""
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length > 0:
             self.rfile.read(min(length, 1 << 20))  # drain the probe body
         with _state_lock:
             mode = _tokenize_mode
+        if mode == "hang":
+            self._hang()
+            return
         if mode == "404":
             self._send_json(404, {"detail": "Not Found"})
             return
@@ -347,7 +362,7 @@ class MockBackendHandler(BaseHTTPRequestHandler):
                               "tokens": TOKENIZE_IDS, "token_strs": None})
 
     def _handle_admin_tokenize_mode(self):
-        """POST /admin/tokenize-mode?mode=ids|404"""
+        """POST /admin/tokenize-mode?mode=ids|404|hang"""
         global _tokenize_mode
         mode = parse_qs(urlparse(self.path).query).get("mode", ["ids"])[0]
         if mode not in VALID_TOKENIZE_MODES:
@@ -358,6 +373,24 @@ class MockBackendHandler(BaseHTTPRequestHandler):
             _tokenize_mode = mode
         print(f"[Backend {BACKEND_ID}] Tokenize mode set to: {mode}", flush=True)
         self._send_json(200, {"tokenize_mode": mode})
+
+    def _hang(self):
+        """Hold the connection open without answering, then drop it."""
+        time.sleep(HANG_SLEEP_S)
+        self.close_connection = True
+
+    def _handle_admin_metrics_mode(self):
+        """POST /admin/metrics-mode?mode=ok|hang"""
+        global _metrics_mode
+        mode = parse_qs(urlparse(self.path).query).get("mode", ["ok"])[0]
+        if mode not in VALID_METRICS_MODES:
+            self._send_json(400, {"error": f"invalid mode: {mode!r}",
+                                  "valid": sorted(VALID_METRICS_MODES)})
+            return
+        with _state_lock:
+            _metrics_mode = mode
+        print(f"[Backend {BACKEND_ID}] Metrics mode set to: {mode}", flush=True)
+        self._send_json(200, {"metrics_mode": mode})
 
     def _handle_admin_kv_events(self):
         """POST /admin/kv-events?action=start|clear|stop"""
@@ -464,6 +497,10 @@ class MockBackendHandler(BaseHTTPRequestHandler):
         """
         with _state_lock:
             usage = _gpu_cache_usage
+            mode = _metrics_mode
+        if mode == "hang":
+            self._hang()
+            return
         body = (
             "# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage fraction\n"
             "# TYPE vllm:gpu_cache_usage_perc gauge\n"

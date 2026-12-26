@@ -2,7 +2,7 @@
 
 > **Architectural Gap Analysis**
 > Generated: 2025-12-27 | Reorganized: 2026-03-22
-> Current State: 2.3.0 (CHANGELOG `[2.3.0]`); single maintainer. The citable GPU results are the October 2026 campaigns (README, `docs/benchmarks/benchmark-results-current.md`), not July 2026 (§25) or the 5-prefix figures.
+> Current State: 2.3.1 (CHANGELOG `[2.3.1]`); single maintainer. The citable GPU results are the October 2026 campaigns (README, `docs/benchmarks/benchmark-results-current.md`), not July 2026 (§25) or the 5-prefix figures.
 
 This document tracks **open** backlog items for Ranvier Core v1.0.
 Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
@@ -2426,14 +2426,16 @@ Steps 1–2 can land in one PR (logic + I/O, warn-only behaviour), 3–6 in a se
 
 Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was built.
 
-- [ ] **[HIGH] Do not destroy a socket with a read still pending on it.** Three call sites wrap
-      `in.read()` in `with_timeout`, then close and destroy the streams and the connection when it
-      fires: `HealthService::scrape_vllm_metrics` (200 ms, on by default),
+- [x] **[HIGH] Do not destroy a socket with a read still pending on it.** Fixed in 2.3.1. Four call
+      sites wrapped `in.read()` in `with_timeout`, then destroyed the connection when it fired:
+      `HttpController::stream_backend_response` (30 s per chunk, or the request deadline),
+      `HealthService::scrape_vllm_metrics` (200 ms, on by default),
       `LocalDiscoveryService::http_get_local` (Ranvier Local's port scan) and
-      `AlignmentProber::post_tokenize`. `with_timeout` does not cancel the read. In the pinned
-      Seastar (`837ecedb`), `input_stream::close()` only calls `shutdown(SHUT_RD)`, which makes the
-      pending poll or recv complete, and the caller frees the state before the reactor collects that
-      completion:
+      `AlignmentProber::post_tokenize`. The review missed the proxy; it turned up while fixing the
+      other three. `with_timeout` does not cancel the read. In the pinned Seastar (`837ecedb`),
+      `input_stream::close()` only calls `shutdown(SHUT_RD)`, which makes the pending poll or recv
+      complete, and the caller freed the state before the reactor collected that completion (the
+      proxy skipped even the close: `ConnectionBundle::close()` is a no-op once `is_valid` is false):
       - **linux-aio:** `reactor_backend_aio::forget()` deletes the `aio_pollable_fd_state` that holds
         the `pollable_fd_state_completion` the kernel event points at; `complete_with()` then runs on
         freed memory.
@@ -2442,12 +2444,16 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       - **epoll:** safe; deleting the fd state breaks the promise and the continuations never run.
 
       Trigger: a backend that accepts the connection and then stalls. No crash has been traced to it;
-      the freed block is usually still intact when the event arrives. The scrape and the scan have had
-      the pattern since 2.0.0.
-      **Fix:** never abandon the read. Arm a `timer<lowres_clock>` for the deadline that sets a flag
-      and calls `conn.shutdown_input()`, `co_await in.read()` directly, then close and report a
-      timeout if the flag is set. One shared helper for the three sites.
-      **Gate:** `make sanitize-test`, plus a mock backend that accepts and never answers.
+      the freed block is usually still intact when the event arrives. All but the probe date from
+      2.0.0.
+      **Fix:** `read_with_deadline()` (`src/deadline_read.hpp`). At the deadline it shuts down the
+      socket's input, waits for the read to complete, and only then reports the timeout. The other
+      `with_timeout` uses in `src/` wrap connects, DNS lookups and gates, not socket reads.
+- [ ] **Gate for the fix (needs a build).** `make sanitize-test`, which now includes
+      `deadline_read_test` (a reactor test against a silent loopback peer), and
+      `test_kv_alignment_probe.py::test_03` (a backend that never answers `/tokenize` or `/metrics`).
+      The proxy path is covered by the `timeout` failure mode in `test_health_circuit_breaker.py`,
+      which is not in the CI list.
 
 ---
 

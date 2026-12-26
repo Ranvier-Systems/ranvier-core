@@ -8,6 +8,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Nothing yet.
 
+## [2.3.1] - 2026-12-26
+
+One memory-safety fix, and the release notes and version strings that the `v2.3.0` tag was cut
+without. **Recommended for everyone on 2.0.0 or later.** From 2.3.0 there is nothing to change.
+From 2.2.0, read the 2.3.0 upgrade notes below.
+
+### Fixed
+
+- **A backend read that timed out could be completed by the kernel after its memory was freed.**
+  Four places stopped waiting for a read at its deadline and then dropped the connection with the
+  read still pending:
+  - the proxy, when a backend sends nothing for 30 s or the request deadline passes
+  - the vLLM metrics scrape (200 ms, on by default)
+  - Ranvier Local's port scan
+  - the alignment probe added in 2.3.0
+
+  The other three date from 2.0.0. It affects Seastar's linux-aio and io_uring I/O backends, not
+  epoll. The read is now cancelled and finished before the connection goes away. Timeouts and
+  their error handling are unchanged. Found by reading the code; no crash has been traced to it.
+  BACKLOG §31.
+
+### Changed
+
+- CI's integration run includes the KV-event alignment probe suite, which also covers a backend
+  that accepts a probe or scrape and never answers.
+
 ## [2.3.0] - 2026-12-26
 
 Cache-event release. vLLM's native KV-event stream, which tells the router exactly which
@@ -48,11 +74,13 @@ From 2.1.0, read the 2.2.0 upgrade notes too: five routing defaults changed ther
 
 ### Known issues
 
-- When a backend accepts a connection and then does not answer before the timeout, the vLLM
-  metrics scrape (200 ms), Ranvier Local's port scan and the new alignment probe each close the
-  connection with a read still pending. With Seastar's linux-aio and io_uring I/O backends the
-  kernel can complete that read after its memory is freed. Found by reading the code, not from a
-  crash report. The scrape and the port scan have done this since 2.0.0. BACKLOG §31.
+- **Fixed in 2.3.1.** When a backend accepts a connection and then does not answer before the
+  timeout, the proxy, the vLLM metrics scrape, Ranvier Local's port scan and the new alignment
+  probe each drop the connection with a read still pending. With Seastar's linux-aio and io_uring
+  I/O backends the kernel can complete that read after its memory is freed. All but the probe have
+  done this since 2.0.0.
+- The `v2.3.0` tag predates these notes, so its own README, Helm chart and CHANGELOG still name
+  2.2.0 as the latest release. The code is what is described here.
 
 ### Measurement status
 
