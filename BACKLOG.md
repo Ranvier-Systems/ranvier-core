@@ -2449,11 +2449,21 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       **Fix:** `read_with_deadline()` (`src/deadline_read.hpp`). At the deadline it shuts down the
       socket's input, waits for the read to complete, and only then reports the timeout. The other
       `with_timeout` uses in `src/` wrap connects, DNS lookups and gates, not socket reads.
-- [ ] **Gate for the fix (needs a build).** `make sanitize-test`, which now includes
-      `deadline_read_test` (a reactor test against a silent loopback peer), and
-      `test_kv_alignment_probe.py::test_03` (a backend that never answers `/tokenize` or `/metrics`).
-      The proxy path is covered by the `timeout` failure mode in `test_health_circuit_breaker.py`,
-      which is not in the CI list.
+- [ ] **[HIGH] Get a real sanitizer run on the fix.** `deadline_read_test` and
+      `test_kv_alignment_probe.py::test_03` (a backend that never answers) pass in CI on `450dd47`,
+      but the Sanitizer Tests job had not run a single test: its build stopped at
+      `std::hardware_destructive_interference_size`, which Clang 17 does not provide, and
+      `make ... | tee` without `pipefail` reported success. The same error is in every log sampled
+      back to 2026-10-03; older logs have expired. The build now takes the value from g++ and the
+      job fails when `make` fails. **Gate:** a green Sanitizer Tests run whose log has the ctest
+      summary. Months of code go under ASan at once, so expect findings unrelated to this fix.
+- [ ] **[MEDIUM] Repair `test_health_circuit_breaker.py` and add it to the CI list.** Tests 05, 07 and
+      08 failed on a local run on 2026-12-26 because almost no request reached `backend1`. They
+      predate 2.2.0's `miss_placement: least_loaded`. In 05 one hung request makes the router send the
+      rest to `backend2`, so the circuit never sees its 5 failures. In 07 the likely cause is the 30 s
+      circuit recovery timeout: the test waits 20 s, and 08 starts right after it. Still to confirm:
+      the same result on the 2.3.0 image. Also, `SKIP_BUILD=0` does not force a rebuild as
+      `conftest.py` says it does, so a local run can test an old image.
 
 ---
 

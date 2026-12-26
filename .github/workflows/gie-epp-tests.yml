@@ -79,6 +79,8 @@ jobs:
       - name: Run ctest (WITH_GIE_EPP=ON)
         id: tests
         run: |
+          # Without pipefail the step reports tee's status and hides a failure.
+          set -o pipefail
           mkdir -p gie-epp-test-results
           docker run --rm \
             -v "$(pwd)/gie-epp-test-results:/results" \

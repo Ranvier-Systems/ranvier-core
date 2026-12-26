@@ -178,6 +178,8 @@ jobs:
 
       - name: Run unit tests under ASan/UBSan
         run: |
+          # Without pipefail the step reports tee's status and hides a failure.
+          set -o pipefail
           mkdir -p sanitize-results
           docker run --rm \
             -v "$(pwd):/src" \
