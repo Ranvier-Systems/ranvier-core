@@ -145,7 +145,7 @@ ALL_PROJECT_NAMES = (
     "ranvier-negative-path-test",
     "ranvier-prefix-routing-test",
     "ranvier-load-aware-test",
-    "ranvier-health-circuit-breaker-test",
+    "ranvier-circuit-breaker-test",
     "ranvier-config-loading-test",
     "ranvier-persistence-test",
 )
@@ -721,8 +721,9 @@ def _bring_up_cluster(project_name: str) -> None:
 
     Idempotent with respect to previous runs: always issues ``down -v`` first
     so stale volumes from a failed previous session can't leak in.  Honors
-    ``SKIP_BUILD=1`` to skip the image build step, and tries a no-build
-    ``create`` probe to detect pre-built images automatically.
+    ``SKIP_BUILD=1`` to skip the image build step and ``SKIP_BUILD=0`` to
+    force it. When unset, tries a no-build ``create`` probe and reuses any
+    images that already exist, however old they are.
 
     Raises :class:`RuntimeError` on any failure so the caller's ``try/finally``
     can tear down partial state.
@@ -737,9 +738,11 @@ def _bring_up_cluster(project_name: str) -> None:
         check=False,
     )
 
-    skip_build = os.environ.get("SKIP_BUILD", "").lower() in ("1", "true", "yes")
+    skip_build_env = os.environ.get("SKIP_BUILD", "").lower()
+    skip_build = skip_build_env in ("1", "true", "yes")
+    force_build = skip_build_env in ("0", "false", "no")
 
-    if not skip_build:
+    if not skip_build and not force_build:
         try:
             compose_cmd = get_compose_cmd()
             create_result = subprocess.run(

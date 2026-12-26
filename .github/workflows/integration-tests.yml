@@ -48,7 +48,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: read
@@ -131,6 +131,7 @@ jobs:
               tests/integration/test_intelligence_layer.py \
               tests/integration/test_metrics.py \
               tests/integration/test_persistence_recovery.py \
+              tests/integration/test_health_circuit_breaker.py \
               tests/integration/test_attribution_cardinality.py \
               tests/integration/test_admin_keys_usage.py \
               tests/integration/test_kv_alignment_probe.py"
