@@ -210,7 +210,7 @@ If the circuit is OPEN, `handle_proxy` calls
 `HttpController::get_fallback_backend()` which iterates all registered backends
 looking for one whose circuit allows requests. Up to 3 fallback attempts.
 
-If all circuits are open, returns 200 with error body
+If all circuits are open, returns 503 with `Retry-After` and error body
 `"All backends unavailable (circuit breaker open)"`.
 
 ---
@@ -409,11 +409,11 @@ working — backends map on the attributes regardless.
 | Draining / gate closed | 503 | `Server is shutting down` |
 | Concurrency limit | 503 | `Too many concurrent requests` |
 | Persistence backpressure | 503 | `Persistence queue full` |
-| Tokenizer not loaded | 200 | `Tokenizer not loaded` |
+| Tokenizer not loaded | 500 | `Tokenizer not loaded` |
 | Invalid client tokens | 400 | `Invalid prompt_token_ids` |
-| No backends registered | 200 | `No backends registered` |
-| All circuits open | 200 | `All backends unavailable` |
-| Backend IP not found | 200 | `Backend IP not found` |
+| No backends registered | 503 | `No backends registered` |
+| All circuits open | 503 | `All backends unavailable` |
+| Backend IP not found | 503 | `Backend IP not found` |
 | Connection failed | SSE error | `Backend connection failed after retries` |
 | Request timeout | SSE error | `Request timed out` |
 | Backend parse error | SSE error | `Backend response parsing error` |

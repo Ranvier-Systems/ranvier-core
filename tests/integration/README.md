@@ -135,7 +135,8 @@ The same knobs are also settable at runtime via `POST /admin/latency`,
 
 ### Build Optimization
 
-The test script automatically skips building if Docker images already exist:
+The test script skips building if Docker images already exist, even if they are
+older than your source tree. Rebuild after changing C++ code or the mock backend:
 
 ```bash
 # First run builds images (slow)

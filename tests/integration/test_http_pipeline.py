@@ -631,22 +631,18 @@ class HttpPipelineNoBackendTest(ClusterTestCase):
         super().setUpClass()
 
     def test_08_503_when_no_backends(self):
-        """Request with no registered backends returns an error."""
+        """Request with no registered backends returns 503."""
         print("\nTest: Error when no backends registered")
         api_url = NODES["node1"]["api"]
 
         # Use stream=False so the raw JSON error body is readable.
-        # Ranvier currently returns 200 with a JSON error body (the
-        # routing-failure path does not call set_status).  Accept
-        # 200, 502, or 503.
         status, text, headers = send_chat_request(
             api_url,
             [{"role": "user", "content": "no backends available"}],
             stream=False,
         )
-        self.assertIn(
-            status, (200, 502, 503),
-            f"Expected 200, 502, or 503 with no backends, got {status}",
+        self.assertEqual(
+            status, 503, f"Expected 503 with no backends, got {status}",
         )
 
         try:

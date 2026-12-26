@@ -21,6 +21,21 @@ headers are ever received. We use it with concurrent requests so wall-time
 stays bounded (~30–40 s per CB-triggering test) instead of scaling linearly
 with request count.
 
+Two rules keep the tests independent of request placement and of each other:
+
+* ``setUp`` removes and re-registers node1's backends. Removing a backend
+  drops its circuit, so no test starts inside the 30 s recovery window of the
+  one before it.
+* A test that needs a request to reach backend1 makes backend1 the only
+  backend on node1, or reuses a prompt whose route it learned that way. With
+  both registered, the router sends new prompts away from a backend that has
+  requests hanging on it.
+
+Once Ranvier has picked a backend, a streaming reply carries ``HTTP 200`` even
+if that backend never answers: the status goes out before it connects, and the
+failure is reported in the body. The helpers below therefore judge success by
+the reply text. With no backend to pick, the status is 503.
+
 Coverage map:
 
     BACKLOG §6.4 item                     | tests
@@ -29,11 +44,13 @@ Coverage map:
     Circuit breaker state transitions     | test_03, test_04, test_05
     Connection pool resilience            | test_06, test_07, test_08
     Rate limiting behaviour               | test_09, test_10
+    No usable backend (§31)               | test_05, test_11
 
 Relies on circuit-breaker defaults from ``src/config_infra.hpp``
 (failure_threshold=5, success_threshold=2, recovery_timeout=30s) and health
-defaults (check_interval=5s, recovery_threshold=2). These are NOT overridable
-from docker-compose.test.yml, so the tests are designed around the defaults.
+default check_interval=5s (one TCP connect per cycle decides up or down). These
+are NOT overridable from docker-compose.test.yml, so the tests are designed
+around the defaults.
 
 The ``fault-injection`` compose profile is required so the always-failing
 ``backend-unhealthy`` service starts alongside the cluster. ``setUpClass``
@@ -64,6 +81,8 @@ except ImportError:
 
 import conftest
 from conftest import (
+    BACKENDS,
+    CONTAINER_NAMES,
     ClusterTestCase,
     DOCKER_HOST,
     MOCK_BACKEND_PORTS,
@@ -72,6 +91,8 @@ from conftest import (
     docker_network_connect,
     docker_network_disconnect,
     extract_backend_id,
+    get_all_metrics,
+    get_container_logs,
     get_docker_network_name,
     metric_is_registered,
     run_compose,
@@ -90,16 +111,59 @@ def send_chat_request(
     prompt: str = "test",
     timeout: int = REQUEST_TIMEOUT,
 ) -> Tuple[int, str, Dict[str, str]]:
-    """Thin wrapper around the conftest helper — single message, 1 retry."""
+    """Thin wrapper around the conftest helper — single message, 1 attempt.
+
+    Returns status -1 when no backend answered, including an ``HTTP 200``
+    whose body only carries Ranvier's error (see the module docstring).
+    """
     status, body, headers = _conftest_send_chat_request(
         api_url,
         [{"role": "user", "content": prompt}],
         timeout=timeout,
         retries=1,
     )
-    if status == 0:
+    if status == 0 or (status == 200 and not body):
         status = -1
     return status, body, headers
+
+
+def served_by(api_url: str, prompt: str, timeout: int = 10) -> Optional[int]:
+    """Return the id of the backend that answered, or None if none did.
+
+    Reads the mock's reply text. Ranvier's ``X-Backend-ID`` header names the
+    backend it chose before connecting, which a fallback can replace.
+    """
+    _, body, _ = send_chat_request(api_url, prompt, timeout=timeout)
+    return extract_backend_id(body)
+
+
+def post_chat(api_url: str, prompt: str, timeout: int = 10) -> requests.Response:
+    """Send one streaming chat request and return the raw reply.
+
+    ``send_chat_request`` drops the text of an error; this keeps it.
+    """
+    return requests.post(
+        f"{api_url}/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+        },
+        timeout=timeout,
+    )
+
+
+def routable_prompt(label: str) -> str:
+    """Return a prompt long enough for Ranvier to learn a route for it.
+
+    Routes are stored in whole 16-token blocks, so a shorter prompt is placed
+    afresh on every request. ``label`` comes first to keep prompts distinct.
+    """
+    return (
+        f"{label}: explain in a few short sentences how a load balancer decides "
+        "where to send each request, what it should do when one of its servers "
+        "stops answering, and how it finds out that the server is healthy again."
+    )
 
 
 # =============================================================================
@@ -174,6 +238,19 @@ def _negative_signal_snapshot(metrics_url: str) -> Dict[str, float]:
         name: sum_metric_by_substring(metrics_url, name)
         for name in _NEGATIVE_SIGNAL_METRICS
     }
+
+
+def count_timeouts(metrics_url: str) -> float:
+    """Return how many requests the node has timed out.
+
+    A substring match would count each one twice: ``http_requests_timeout_by_key``
+    repeats the total per API key.
+    """
+    return sum(
+        sum(values)
+        for name, values in get_all_metrics(metrics_url).items()
+        if name.endswith("http_requests_timeout")
+    )
 
 
 def _concurrent_chat_requests(
@@ -256,6 +333,50 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         else:
             os.environ["RANVIER_COMPOSE_PROFILE"] = cls._original_env_profile
         conftest.COMPOSE_PROFILE = cls._original_module_profile
+
+    def setUp(self) -> None:
+        super().setUp()
+        reset_all_backends()
+        self._use_only_backends(*BACKENDS)
+
+    def _use_only_backends(self, *backend_ids: int) -> None:
+        """Make ``backend_ids`` node1's only backends, with closed circuits."""
+        for backend_id in (*BACKENDS, UNHEALTHY_BACKEND_ID):
+            resp = requests.delete(
+                f"{NODES['node1']['api']}/admin/backends",
+                params={"id": str(backend_id)},
+                timeout=10,
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+        for backend_id in backend_ids:
+            self._register_backend(backend_id)
+
+    def _register_backend(self, backend_id: int) -> None:
+        resp = requests.post(
+            f"{NODES['node1']['api']}/admin/backends",
+            params={"id": str(backend_id), **BACKENDS[backend_id]},
+            timeout=10,
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+    def _wait_for_backend1_health(self, *, dead: bool, timeout_s: int) -> bool:
+        """Wait until node1's health check reports backend1 dead (or alive)."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            dump = requests.get(
+                f"{NODES['node1']['api']}/admin/dump/backends", timeout=10,
+            ).json()
+            if any(b["id"] == 1 and b["is_dead"] is dead for b in dump["backends"]):
+                return True
+            time.sleep(1)
+        return False
+
+    def _assert_unavailable(self, resp: requests.Response, error: str) -> None:
+        """Check for a 503 that names the error and says when to retry."""
+        print(f"  HTTP {resp.status_code}: {resp.text.strip()}")
+        self.assertIn(error, resp.text)
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("Retry-After", resp.headers)
 
     def tearDown(self) -> None:
         # Always reset every backend to mode=none between tests so a leaked
@@ -534,100 +655,69 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         print("  PASSED: circuit closed after half-open probes")
 
     def test_05_fallback_to_healthy_backend(self):
-        """With backend1 hung and backend2 healthy, the router should open
-        backend1's circuit and fall back to backend2.
+        """With backend1's circuit open and backend2 healthy, requests routed
+        to backend1 should be answered by backend2.
 
-        ``fallback_attempts`` only fires when the router selects a backend
-        whose circuit is already OPEN, so this test must first drive
-        backend1's circuit open with a concurrent burst (Phase 1) before
-        looking for the fallback metric (Phase 2). ``status_503`` would
-        leave the circuit closed indefinitely (see module docstring).
+        ``fallback_attempts`` only fires when the router picks a backend whose
+        circuit is already OPEN. So the test first opens backend1's circuit
+        while backend1 is the only choice (Phase 1), then adds backend2 and
+        repeats prompts whose learned route is backend1 (Phase 2). In between,
+        with every circuit open, a request should get a 503.
         """
         print("\nTest: Fallback to healthy backend")
 
         node1_api = NODES["node1"]["api"]
         node1_metrics = NODES["node1"]["metrics"]
+        failure_threshold = 5  # config_infra.hpp: CircuitBreakerConfig
+        prompts = [routable_prompt(f"fallback-{i}") for i in range(8)]
 
-        fallback_is_registered = metric_is_registered(
-            node1_metrics, "fallback_attempts",
+        self._use_only_backends(1)
+        print(f"  Learning {len(prompts)} routes to backend1...")
+        self.assertEqual(
+            [served_by(node1_api, p) for p in prompts], [1] * len(prompts),
+            "backend1 should answer while it is healthy and the only backend",
         )
-        print(f"  fallback_attempts metric registered: {fallback_is_registered}")
 
         self.assertTrue(set_failure_mode(BACKEND_ADMIN_URLS["backend1"], "timeout"))
-        # Deliberately leave backend2 healthy.
+        initial_timeouts = count_timeouts(node1_metrics)
+        print(f"  Phase 1: {len(prompts)} concurrent requests to hung backend1 "
+              "(~30 s wait on read timeout)...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+            hung = list(pool.map(lambda p: served_by(node1_api, p, 45), prompts))
+        timeout_delta = count_timeouts(node1_metrics) - initial_timeouts
+        print(f"  Phase 1 http_requests_timeout delta: {timeout_delta}")
+        self.assertEqual(hung, [None] * len(prompts), "A hung backend cannot answer")
+        self.assertGreaterEqual(
+            timeout_delta, failure_threshold,
+            "Too few timeouts to open backend1's circuit",
+        )
 
-        try:
-            initial_fallback = sum_metric_by_substring(
-                node1_metrics, "fallback_attempts",
-            ) if fallback_is_registered else 0.0
-            initial_opens = sum_metric_by_substring(
-                node1_metrics, "circuit_breaker_opens",
-            )
+        self._assert_unavailable(
+            post_chat(node1_api, prompts[0]), "All backends unavailable",
+        )
 
-            # Phase 1 — open backend1's circuit. Concurrent burst so the
-            # 5+ timeouts on backend1 overlap (each ~30 s).
-            phase1_n = 12
-            print(f"  Phase 1: {phase1_n} concurrent requests to drive "
-                  "backend1's circuit open (~30 s wait on read timeout)...")
-            phase1_statuses = _concurrent_chat_requests(
-                node1_api, phase1_n, "fallback-open", per_req_timeout=45,
-            )
-            phase1_success = sum(1 for s in phase1_statuses if s == 200)
-            print(f"  Phase 1 successes: {phase1_success}/{phase1_n} "
-                  "(some succeed via backend2 even before circuit opens)")
-            time.sleep(2)
-            opens_delta = (
-                sum_metric_by_substring(node1_metrics, "circuit_breaker_opens")
-                - initial_opens
-            )
-            print(f"  Phase 1 circuit_breaker_opens delta: {opens_delta}")
-
-            # Phase 2 — backend1 circuit is now OPEN. Subsequent requests
-            # the router targets at backend1 should short-circuit and pick
-            # backend2 instead, incrementing fallback_attempts.
-            phase2_n = 30
-            print(f"  Phase 2: {phase2_n} requests against open-circuit "
-                  "backend1 + healthy backend2...")
-            phase2_successes = 0
-            for i in range(phase2_n):
-                status, _, _ = send_chat_request(
-                    node1_api, f"fallback-route-{i}", timeout=10,
-                )
-                if status == 200:
-                    phase2_successes += 1
-            print(f"  Phase 2 successes: {phase2_successes}/{phase2_n}")
-
-            # Phase 2 should land overwhelmingly on backend2 (open circuit
-            # short-circuits at routing time, no per-request wait).
-            self.assertGreaterEqual(
-                phase2_successes, phase2_n // 2,
-                "Expected majority of Phase 2 traffic to succeed via "
-                f"fallback to backend2, got {phase2_successes}/{phase2_n}",
-            )
-
-            if not fallback_is_registered:
-                self.skipTest(
-                    "fallback_attempts metric is not registered on this "
-                    "build — traffic-level fallback was validated, metric "
-                    "check skipped",
-                )
-
-            time.sleep(2)
-            fallback_delta = (
-                sum_metric_by_substring(node1_metrics, "fallback_attempts")
-                - initial_fallback
-            )
-            print(f"  fallback_attempts delta: {fallback_delta}")
-            self.assertGreater(
-                fallback_delta, 0,
-                "Expected fallback_attempts to increment once backend1's "
-                "circuit was open and the router still selected it "
-                f"(delta={fallback_delta})",
-            )
-
-            print("  PASSED: router fell back to healthy backend")
-        finally:
-            set_failure_mode(BACKEND_ADMIN_URLS["backend1"], "none")
+        # Phase 2 has to finish inside the 30 s recovery_timeout, while the
+        # circuit is still open. Nothing in it waits on backend1.
+        self._register_backend(2)
+        initial_fallback = sum_metric_by_substring(node1_metrics, "fallback_attempts")
+        print("  Phase 2: same prompts, with healthy backend2 registered...")
+        answered_by = [served_by(node1_api, p) for p in prompts]
+        fallback_delta = (
+            sum_metric_by_substring(node1_metrics, "fallback_attempts")
+            - initial_fallback
+        )
+        print(f"  Phase 2 answered by: {answered_by}")
+        print(f"  fallback_attempts delta: {fallback_delta}")
+        self.assertEqual(
+            answered_by, [2] * len(prompts),
+            "backend2 should answer every request while backend1's circuit is open",
+        )
+        self.assertGreater(
+            fallback_delta, 0,
+            "Expected fallback_attempts to increment: these prompts are routed "
+            "to backend1, whose circuit is open",
+        )
+        print("  PASSED: router fell back to healthy backend")
 
     # =========================================================================
     # Connection pool resilience (§6.4)
@@ -668,8 +758,8 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         print("  PASSED: pooled connections reused cleanly")
 
     def test_07_recovery_after_backend_restart(self):
-        """A full backend outage + recovery should leave Ranvier able to
-        route to the restored backend once health checks re-converge.
+        """After a backend outage, node1 should stop using the backend, then
+        route to it again once it is back.
 
         We isolate the backend via ``docker network disconnect`` rather
         than ``docker compose stop``. ``stop`` with the
@@ -683,82 +773,83 @@ class HealthCircuitBreakerTest(ClusterTestCase):
 
         node1_api = NODES["node1"]["api"]
         network = self.__class__.docker_network
-        backend1_container = "backend1"
-        backend1_ip = "172.28.1.10"
+        backend1_container = CONTAINER_NAMES["backend1"]
+        backend1_ip = str(BACKENDS[1]["ip"])
 
-        # Warm the pool.
-        print("  Warming connection pool...")
-        status, _, _ = send_chat_request(node1_api, "restart-warmup", timeout=10)
-        self.assertEqual(status, 200, "Warmup request should succeed")
+        # Learn backend1 as this prompt's route, so that it goes back there
+        # after the outage. It must not be sent while backend1 is down: the
+        # router would then move the route to backend2.
+        recovery_prompt = routable_prompt("restart-recover")
+        self._use_only_backends(1)
+        self.assertEqual(
+            served_by(node1_api, recovery_prompt), 1,
+            "backend1 should answer before the outage",
+        )
+        self._register_backend(2)
 
-        reconnected = False
         try:
             print(f"  Disconnecting {backend1_container} from network {network}...")
-            disconnected = docker_network_disconnect(network, backend1_container)
             self.assertTrue(
-                disconnected,
+                docker_network_disconnect(network, backend1_container),
                 f"Failed to disconnect {backend1_container} from {network}",
             )
-            time.sleep(3)  # Let the node notice.
-
-            print("  Sending requests with backend1 unreachable — "
-                  "expect backend2 fallback...")
-            successes_during_outage = 0
-            for i in range(10):
-                status, _, _ = send_chat_request(
-                    node1_api, f"restart-outage-{i}", timeout=15,
-                )
-                if status == 200:
-                    successes_during_outage += 1
-            print(f"  Successes during outage: {successes_during_outage}/10")
-            self.assertGreater(
-                successes_during_outage, 0,
-                "backend2 should absorb traffic while backend1 is unreachable",
+            # check_interval 5 s + check_timeout 3 s, plus margin.
+            self.assertTrue(
+                self._wait_for_backend1_health(dead=True, timeout_s=30),
+                "node1 never marked the unreachable backend1 dead",
+            )
+            print("  node1 marked backend1 dead; sending 10 requests...")
+            answered_by = [
+                served_by(node1_api, routable_prompt(f"restart-outage-{i}"))
+                for i in range(10)
+            ]
+            print(f"  Answered by: {answered_by}")
+            self.assertEqual(
+                answered_by, [2] * 10,
+                "backend2 should answer everything while backend1 is unreachable",
             )
         finally:
             print(f"  Reconnecting {backend1_container} to {network}...")
             reconnected = docker_network_connect(
                 network, backend1_container, ip=backend1_ip,
             )
-            if not reconnected:
-                # Fall back to reconnecting without a fixed IP — better
-                # than leaving the container orphaned.
-                reconnected = docker_network_connect(network, backend1_container)
-            if not reconnected:
-                print(f"  WARNING: failed to reconnect {backend1_container}; "
-                      "subsequent tests may fail")
-
-        # health check_interval = 5s × recovery_threshold = 2 → 10s minimum.
-        # Add a 10s buffer for health-check drift.
-        wait_s = 20
-        print(f"  Waiting {wait_s}s for health check cycle to re-add backend1...")
-        time.sleep(wait_s)
-
-        print("  Probing for backend1 to become routable again...")
-        saw_backend1 = False
-        any_success = False
-        for i in range(30):
-            status, body, headers = send_chat_request(
-                node1_api, f"restart-recover-{i}", timeout=10,
-            )
-            if status == 200:
-                any_success = True
-                if extract_backend_id(body, headers) == 1:
-                    saw_backend1 = True
-                    break
-
-        print(f"  backend1 routable after restart: {saw_backend1}")
-        self.assertTrue(any_success, "Requests should succeed after backend1 restart")
+        # Its registration uses this address, so no other one will do.
         self.assertTrue(
-            saw_backend1,
-            "After restart and health-check window, backend1 should be "
-            "routable again (never saw X-Backend-ID=1 in 30 probes)",
+            reconnected,
+            f"Failed to reconnect {backend1_container} at {backend1_ip}",
         )
-        print("  PASSED: cluster recovered backend1 after restart")
+
+        self.assertTrue(
+            self._wait_for_backend1_health(dead=False, timeout_s=30),
+            "node1 never marked backend1 alive again after it came back",
+        )
+        print("  node1 marked backend1 alive; waiting for it to answer...")
+
+        # Normally the first request succeeds. Allow for a request that failed
+        # just as the network went down: 30 s recovery_timeout, plus margin.
+        started = time.monotonic()
+        answer: Optional[int] = None
+        while answer != 1 and time.monotonic() - started < 60:
+            answer = served_by(node1_api, recovery_prompt)
+            if answer != 1:
+                time.sleep(1)
+        if answer != 1:
+            print(get_container_logs(CONTAINER_NAMES["node1"], tail=60))
+        self.assertEqual(
+            answer, 1,
+            "backend1 is alive again but did not answer its own prompt within 60 s",
+        )
+        print(f"  PASSED: backend1 answered {time.monotonic() - started:.1f}s "
+              "after being marked alive")
 
     def test_08_timeout_handling_for_slow_backend(self):
-        """A backend stuck in timeout mode should trigger timeout accounting
-        — Ranvier must not hang the caller for the full mock-backend timeout.
+        """A backend that accepts a request and never answers should cost that
+        request a timeout, not the router.
+
+        Ranvier gives up on a silent backend after 30 s; the mock stays silent
+        for 60 s. Afterwards the same node must still serve requests. In 2.3.0
+        and earlier, the abandoned read could complete into freed memory
+        (BACKLOG §31).
         """
         print("\nTest: Timeout handling for slow backend")
 
@@ -766,58 +857,35 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         node1_metrics = NODES["node1"]["metrics"]
         backend1_admin = BACKEND_ADMIN_URLS["backend1"]
 
-        initial_timeouts = sum_metric_by_substring(node1_metrics, "http_requests_timeout")
-        print(f"  Initial http_requests_timeout: {initial_timeouts}")
-
+        self._use_only_backends(1)
         self.assertTrue(
             set_failure_mode(backend1_admin, "timeout"),
             "Failed to set backend1 to timeout mode",
         )
+        initial_timeouts = count_timeouts(node1_metrics)
 
-        try:
-            # Budget well below the mock backend's timeout sleep (~60s).
-            # Ranvier's own per-request budget should fire well before that.
-            budget_s = 30
-            print(f"  Sending 6 requests with a {budget_s}s budget each...")
-            statuses = []
-            over_budget = 0
-            for i in range(6):
-                t0 = time.time()
-                status, _, _ = send_chat_request(
-                    node1_api, f"timeout-{i}", timeout=budget_s,
-                )
-                elapsed = time.time() - t0
-                statuses.append(status)
-                if elapsed > budget_s - 1:
-                    over_budget += 1
-                print(f"    Request {i}: status={status} elapsed={elapsed:.1f}s")
+        budget_s = 45
+        print(f"  Sending a request to hung backend1 ({budget_s}s budget)...")
+        started = time.monotonic()
+        resp = post_chat(node1_api, "slow-backend", timeout=budget_s)
+        elapsed = time.monotonic() - started
+        timeout_delta = count_timeouts(node1_metrics) - initial_timeouts
+        print(f"  Reply after {elapsed:.1f}s: {resp.text.strip()}")
+        print(f"  http_requests_timeout delta: {timeout_delta}")
+        self.assertIn(
+            "Request timed out", resp.text,
+            "Ranvier should tell the client that the backend timed out",
+        )
+        self.assertGreater(
+            timeout_delta, 0, "Expected http_requests_timeout to increment",
+        )
 
-            self.assertLess(
-                over_budget, len(statuses),
-                f"Every request hit the {budget_s}s budget — Ranvier is not "
-                "enforcing its own upstream timeout",
-            )
-
-            # backend2 may still serve some 200s via fallback — that's fine.
-            # We only require that at least one request registered as a
-            # gateway-level failure (502/504) OR that the timeout metric
-            # incremented.
-            time.sleep(2)
-            final_timeouts = sum_metric_by_substring(node1_metrics, "http_requests_timeout")
-            timeout_delta = final_timeouts - initial_timeouts
-            gateway_errors = sum(1 for s in statuses if s in (502, 503, 504))
-            print(f"  http_requests_timeout delta: {timeout_delta}")
-            print(f"  Gateway-error responses (502/503/504): {gateway_errors}")
-
-            self.assertGreater(
-                timeout_delta + gateway_errors, 0,
-                "Expected either http_requests_timeout or gateway-error responses "
-                f"when backend1 hangs (timeout_delta={timeout_delta}, "
-                f"gateway_errors={gateway_errors})",
-            )
-            print("  PASSED: slow backend handled within budget")
-        finally:
-            set_failure_mode(backend1_admin, "none")
+        self.assertTrue(set_failure_mode(backend1_admin, "none"))
+        self.assertEqual(
+            served_by(node1_api, "slow-backend-recovered"), 1,
+            "node1 should still route to backend1 after the timeout",
+        )
+        print("  PASSED: slow backend timed out and the node kept serving")
 
     # =========================================================================
     # Rate limiting (§6.4)
@@ -853,6 +921,21 @@ class HealthCircuitBreakerTest(ClusterTestCase):
             "test_negative_paths.py::test_04; dedicated rate-limit suite "
             "deferred until hot-reload API available"
         )
+
+    # =========================================================================
+    # No usable backend (§31)
+    # =========================================================================
+
+    def test_11_no_backends_returns_503(self):
+        """With no backend registered, a request should get a 503, not a 200
+        that carries an error."""
+        print("\nTest: 503 when no backend is registered")
+
+        self._use_only_backends()
+        self._assert_unavailable(
+            post_chat(NODES["node1"]["api"], "no-backends"), "No backends registered",
+        )
+        print("  PASSED: no backend is reported as 503")
 
 
 # =============================================================================
