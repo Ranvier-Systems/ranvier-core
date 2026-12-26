@@ -132,7 +132,8 @@ jobs:
               tests/integration/test_metrics.py \
               tests/integration/test_persistence_recovery.py \
               tests/integration/test_attribution_cardinality.py \
-              tests/integration/test_admin_keys_usage.py"
+              tests/integration/test_admin_keys_usage.py \
+              tests/integration/test_kv_alignment_probe.py"
             echo "Running all integration tests"
           fi
 
