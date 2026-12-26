@@ -62,6 +62,8 @@ public:
         int backend_status_code = 0;        // Parsed numeric status from the status
                                             // line (e.g. 200, 429, 500). 0 if the
                                             // status line wasn't parsed this push.
+        std::string content_type;           // Content-Type value, set along with the
+                                            // status. Empty if the backend sent none.
         bool done = false;                  // Is the stream finished (0-length chunk)?
         bool has_error = false;             // Did parsing encounter an error?
         bool connection_close = false;      // Backend signaled Connection: close (or HTTP/1.0 without keep-alive)

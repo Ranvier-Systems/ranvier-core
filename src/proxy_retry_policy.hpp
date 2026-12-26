@@ -329,4 +329,46 @@ inline StaleRetryDecision should_retry_stale_connection(
     return {true, "empty response on pooled connection"};
 }
 
+// ---------------------------------------------------------------------------
+// Client Status
+// ---------------------------------------------------------------------------
+
+// What the client is told when the proxy, not the backend, ended the request.
+struct ProxyFailure {
+    int http_status;
+    const char* message;
+};
+
+// Map the proxy's failure flags to a status, or nullopt if none is set.
+// Only for failures after the request may have reached a backend: 502 and 504
+// say it may have been processed. (Never connecting at all is a 503.)
+//
+// Pure function — no side effects, no Seastar dependency.
+inline std::optional<ProxyFailure> classify_proxy_failure(
+    bool timed_out,
+    bool connection_error,
+    bool connection_failed,
+    bool response_invalid) {
+
+    if (timed_out) {
+        return ProxyFailure{504, "Request timed out"};
+    }
+    if (connection_error) {
+        return ProxyFailure{502, "Backend connection lost"};
+    }
+    if (connection_failed) {
+        return ProxyFailure{502, "Backend connection failed"};
+    }
+    if (response_invalid) {
+        return ProxyFailure{502, "Backend response could not be parsed"};
+    }
+    return std::nullopt;
+}
+
+// The status to send the client for a backend's status: the same one, unless it
+// can't stand as a final status (missing, malformed or 1xx).
+inline int client_status_for_backend(int backend_status) {
+    return backend_status >= 200 && backend_status <= 599 ? backend_status : 502;
+}
+
 }  // namespace ranvier

@@ -911,3 +911,41 @@ TEST_F(StaleConnectionRetryTest, NoRetryAtExactBudgetLimit) {
     EXPECT_FALSE(decision.should_retry);
     EXPECT_STREQ(decision.reason, "stale retry limit reached");
 }
+
+// =============================================================================
+// Client Status Tests
+// =============================================================================
+
+TEST(ProxyFailureTest, NoFlagsIsNoFailure) {
+    EXPECT_FALSE(classify_proxy_failure(false, false, false, false).has_value());
+}
+
+TEST(ProxyFailureTest, TimeoutIs504) {
+    auto failure = classify_proxy_failure(/*timed_out=*/true, false, false, false);
+    ASSERT_TRUE(failure.has_value());
+    EXPECT_EQ(failure->http_status, 504);
+    EXPECT_STREQ(failure->message, "Request timed out");
+}
+
+TEST(ProxyFailureTest, LostOrUnreadableResponseIs502) {
+    EXPECT_EQ(classify_proxy_failure(false, /*connection_error=*/true, false, false)->http_status, 502);
+    EXPECT_EQ(classify_proxy_failure(false, false, /*connection_failed=*/true, false)->http_status, 502);
+    EXPECT_EQ(classify_proxy_failure(false, false, false, /*response_invalid=*/true)->http_status, 502);
+}
+
+TEST(ProxyFailureTest, TimeoutWinsOverOtherFlags) {
+    EXPECT_EQ(classify_proxy_failure(true, true, true, true)->http_status, 504);
+}
+
+TEST(ClientStatusTest, BackendStatusIsPassedOn) {
+    for (int status : {200, 201, 400, 404, 429, 500, 503, 599}) {
+        EXPECT_EQ(client_status_for_backend(status), status);
+    }
+}
+
+TEST(ClientStatusTest, UnusableBackendStatusIs502) {
+    // 0 = no valid status line; 1xx is never a final status.
+    for (int status : {0, 100, 199, 600, -1}) {
+        EXPECT_EQ(client_status_for_backend(status), 502);
+    }
+}
