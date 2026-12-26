@@ -2468,14 +2468,15 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       several checks could not fail. Each test now starts with closed circuits, controls which
       backend its requests reach, and reads the reply text. `SKIP_BUILD=0` now forces a rebuild, as
       documented.
-- [ ] **[MEDIUM] Errors with no usable backend were sent as HTTP 200.** Fixed. **Gate:** a green
-      `test_health_circuit_breaker.py` run on an image that has the fix (it fails on 2.3.1). Four
-      early returns in `handle_proxy()` (`src/http_controller.cpp`) wrote `{"error": ...}` without
-      `set_status()`, so clients and load balancers saw a success. They now send what
-      `docs/openapi.yaml` already documented: 503 with `Retry-After` for `No backends registered`,
-      `All backends unavailable (circuit breaker open)` and `Backend IP not found`, and 500 for
-      `Tokenizer not loaded`. `test_health_circuit_breaker.py` tests 05 and 11 cover the first two
-      in CI. The other two have no test.
+- [x] **[MEDIUM] Errors with no usable backend were sent as HTTP 200.** Fixed after 2.3.1. An
+      Integration Tests run built from the branch passed on 2026-12-26 (17 passed, 1 skipped), with
+      the 503s coming from the real router. Four early returns in `handle_proxy()`
+      (`src/http_controller.cpp`) wrote `{"error": ...}` without `set_status()`, so clients and load
+      balancers saw a success. They now send what `docs/openapi.yaml` already documented: 503 with
+      `Retry-After` for `No backends registered`, `All backends unavailable (circuit breaker open)`
+      and `Backend IP not found`, and 500 for `Tokenizer not loaded`.
+      `test_health_circuit_breaker.py` tests 05 and 11 cover the first two in CI. The other two have
+      no test.
 - [ ] **[MEDIUM] Failures after a backend is chosen are still HTTP 200.** `docs/openapi.yaml` promises
       503 for `Backend connection failed after retries` and 504 for `Request timed out`. Both arrive
       as an error in the body of a 200, because the reply starts before the proxy connects. Sending
