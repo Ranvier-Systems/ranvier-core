@@ -1730,6 +1730,30 @@ if(RANVIER_BUILD_SANITIZED)
         -fsanitize=address,undefined
         -fno-omit-frame-pointer)
 
+    # Clang before 19 does not define __GCC_DESTRUCTIVE_SIZE, and libstdc++ then
+    # leaves out std::hardware_destructive_interference_size, which
+    # seastar/core/cacheline.hh needs: no test that includes it compiles. Take
+    # the values from g++, which built Seastar, so that cache-line-aligned types
+    # keep the library's layout (the value depends on the architecture).
+    set(_san_defs "")
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19)
+        execute_process(
+            COMMAND g++ -x c++ -dM -E /dev/null
+            RESULT_VARIABLE _gcc_rc
+            OUTPUT_VARIABLE _gcc_macros)
+        if(NOT _gcc_rc EQUAL 0)
+            message(FATAL_ERROR "RANVIER_BUILD_SANITIZED: cannot run g++ to read "
+                "the cache-line sizes Seastar was built with (${_gcc_rc})")
+        endif()
+        foreach(_macro __GCC_DESTRUCTIVE_SIZE __GCC_CONSTRUCTIVE_SIZE)
+            if(_gcc_macros MATCHES "#define ${_macro} ([0-9]+)")
+                list(APPEND _san_defs "${_macro}=${CMAKE_MATCH_1}")
+            else()
+                message(FATAL_ERROR "RANVIER_BUILD_SANITIZED: g++ does not define ${_macro}")
+            endif()
+        endforeach()
+    endif()
+
     # _ranvier_all_targets was captured above for the unit_tests aggregate
     # and lists every directly-defined target at that point — including all
     # *_test executables and the router_test_support OBJECT library. Fuzz
@@ -1741,6 +1765,7 @@ if(RANVIER_BUILD_SANITIZED)
     # tests that link it don't run uninstrumented core routing/gossip code.
     foreach(_t ${_ranvier_all_targets})
         if(_t MATCHES "_test$" OR _t STREQUAL "router_test_support")
+            target_compile_definitions(${_t} PRIVATE ${_san_defs})
             target_compile_options(${_t} PRIVATE ${_san_flags})
             target_link_options(${_t} PRIVATE ${_san_flags})
         endif()
