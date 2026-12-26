@@ -2456,23 +2456,26 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       `make ... | tee` without `pipefail` reported success. The same error is in every log sampled
       back to 2026-10-03; older logs have expired. The build now takes the value from g++ and the
       job fails when `make` fails. Limit: Seastar itself is not built with the sanitizer.
-- [ ] **[MEDIUM] Repair `test_health_circuit_breaker.py` and add it to the CI list.** Repaired, and
-      added to `integration-tests.yml`. **Gate:** a green run on an image that has the 503 fix below
-      (05 and 11 check for it, so they fail on 2.3.1). Tests 05, 07 and 08 were failing because almost no request reached `backend1`. Over four complete local runs (an
-      October image twice, 2.3.0, and the build released as 2.3.1), 07 and 08 failed every time and
-      05 twice, once on the October image, so the read-timeout fix was not the cause. Under 2.2.0's `miss_placement: least_loaded` a hung request sends new prompts to
-      `backend2`, and 07 and 08 most likely started inside the 30 s circuit recovery left by the test
-      before them. Success was also judged by HTTP status, which is 200 even when no backend answers,
-      so several checks could not fail. Each test now starts with closed circuits, controls which
+- [x] **[MEDIUM] Repair `test_health_circuit_breaker.py` and add it to the CI list.** Done, and
+      added to `integration-tests.yml`. The repaired suite, before the 503 checks below were added
+      to it, passed on the 2.3.1 image on 2026-12-26, with only test 10 skipped, as designed. Tests
+      05, 07 and 08 were failing because almost no request reached `backend1`. Over four complete
+      local runs (an October image twice, 2.3.0, and the build released as 2.3.1), 07 and 08 failed
+      every time and 05 twice, once on the October image, so the read-timeout fix was not the cause.
+      Under 2.2.0's `miss_placement: least_loaded` a hung request sends new prompts to `backend2`,
+      and 07 and 08 most likely started inside the 30 s circuit recovery left by the test before
+      them. Success was also judged by HTTP status, which is 200 even when no backend answers, so
+      several checks could not fail. Each test now starts with closed circuits, controls which
       backend its requests reach, and reads the reply text. `SKIP_BUILD=0` now forces a rebuild, as
       documented.
-- [x] **[MEDIUM] Errors with no usable backend were sent as HTTP 200.** Four early returns in
-      `handle_proxy()` (`src/http_controller.cpp`) wrote `{"error": ...}` without `set_status()`, so
-      clients and load balancers saw a success. They now send what `docs/openapi.yaml` already
-      documented: 503 with `Retry-After` for `No backends registered`, `All backends unavailable
-      (circuit breaker open)` and `Backend IP not found`, and 500 for `Tokenizer not loaded`.
-      `test_health_circuit_breaker.py` tests 05 and 11 cover the first two in CI. The other two have
-      no test.
+- [ ] **[MEDIUM] Errors with no usable backend were sent as HTTP 200.** Fixed. **Gate:** a green
+      `test_health_circuit_breaker.py` run on an image that has the fix (it fails on 2.3.1). Four
+      early returns in `handle_proxy()` (`src/http_controller.cpp`) wrote `{"error": ...}` without
+      `set_status()`, so clients and load balancers saw a success. They now send what
+      `docs/openapi.yaml` already documented: 503 with `Retry-After` for `No backends registered`,
+      `All backends unavailable (circuit breaker open)` and `Backend IP not found`, and 500 for
+      `Tokenizer not loaded`. `test_health_circuit_breaker.py` tests 05 and 11 cover the first two
+      in CI. The other two have no test.
 - [ ] **[MEDIUM] Failures after a backend is chosen are still HTTP 200.** `docs/openapi.yaml` promises
       503 for `Backend connection failed after retries` and 504 for `Request timed out`. Both arrive
       as an error in the body of a 200, because the reply starts before the proxy connects. Sending

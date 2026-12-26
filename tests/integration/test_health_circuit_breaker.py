@@ -91,6 +91,7 @@ from conftest import (
     docker_network_connect,
     docker_network_disconnect,
     extract_backend_id,
+    get_all_metrics,
     get_container_logs,
     get_docker_network_name,
     metric_is_registered,
@@ -237,6 +238,19 @@ def _negative_signal_snapshot(metrics_url: str) -> Dict[str, float]:
         name: sum_metric_by_substring(metrics_url, name)
         for name in _NEGATIVE_SIGNAL_METRICS
     }
+
+
+def count_timeouts(metrics_url: str) -> float:
+    """Return how many requests the node has timed out.
+
+    A substring match would count each one twice: ``http_requests_timeout_by_key``
+    repeats the total per API key.
+    """
+    return sum(
+        sum(values)
+        for name, values in get_all_metrics(metrics_url).items()
+        if name.endswith("http_requests_timeout")
+    )
 
 
 def _concurrent_chat_requests(
@@ -665,15 +679,12 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         )
 
         self.assertTrue(set_failure_mode(BACKEND_ADMIN_URLS["backend1"], "timeout"))
-        initial_timeouts = sum_metric_by_substring(node1_metrics, "http_requests_timeout")
+        initial_timeouts = count_timeouts(node1_metrics)
         print(f"  Phase 1: {len(prompts)} concurrent requests to hung backend1 "
               "(~30 s wait on read timeout)...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(prompts)) as pool:
             hung = list(pool.map(lambda p: served_by(node1_api, p, 45), prompts))
-        timeout_delta = (
-            sum_metric_by_substring(node1_metrics, "http_requests_timeout")
-            - initial_timeouts
-        )
+        timeout_delta = count_timeouts(node1_metrics) - initial_timeouts
         print(f"  Phase 1 http_requests_timeout delta: {timeout_delta}")
         self.assertEqual(hung, [None] * len(prompts), "A hung backend cannot answer")
         self.assertGreaterEqual(
@@ -851,17 +862,14 @@ class HealthCircuitBreakerTest(ClusterTestCase):
             set_failure_mode(backend1_admin, "timeout"),
             "Failed to set backend1 to timeout mode",
         )
-        initial_timeouts = sum_metric_by_substring(node1_metrics, "http_requests_timeout")
+        initial_timeouts = count_timeouts(node1_metrics)
 
         budget_s = 45
         print(f"  Sending a request to hung backend1 ({budget_s}s budget)...")
         started = time.monotonic()
         resp = post_chat(node1_api, "slow-backend", timeout=budget_s)
         elapsed = time.monotonic() - started
-        timeout_delta = (
-            sum_metric_by_substring(node1_metrics, "http_requests_timeout")
-            - initial_timeouts
-        )
+        timeout_delta = count_timeouts(node1_metrics) - initial_timeouts
         print(f"  Reply after {elapsed:.1f}s: {resp.text.strip()}")
         print(f"  http_requests_timeout delta: {timeout_delta}")
         self.assertIn(
