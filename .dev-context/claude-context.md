@@ -109,6 +109,7 @@ src/
   stream_parser.{hpp,cpp}     # Zero-copy chunked + SSE parser
   request_rewriter.hpp        # Inject prompt_token_ids into request body (vLLM schema)
   request_timeout.hpp         # with_timeout wrapper with phase-tagged timeout exceptions
+  deadline_read.hpp           # Socket read with a deadline that cancels the read (never with_timeout(in.read()))
 
   # Request Processing / Text
   intent_classifier.{hpp,cpp} # AUTOCOMPLETE (FIM) / EDIT / CHAT classification (pure)
@@ -427,7 +428,7 @@ Local equivalents of the verification workflows, and when to run which: see the 
 
 ## Deployment
 
-- **Docker:** `ghcr.io/ranvier-systems/ranvier:2.2.0` (latest release; `:latest` tracks unreleased `main`; requires `--cap-add=IPC_LOCK`)
+- **Docker:** `ghcr.io/ranvier-systems/ranvier:2.3.1` (latest release; `:latest` tracks unreleased `main`; requires `--cap-add=IPC_LOCK`)
 - **Kubernetes:** Helm chart in `deploy/helm/ranvier/` (StatefulSet, HPA, service discovery)
 - **Local development:** Docker Compose via `docker-compose.test.yml` (3 nodes + 2 backends)
 

@@ -6,6 +6,95 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [2.3.1] - 2026-12-26
+
+One memory-safety fix, and the release notes and version strings that the `v2.3.0` tag was cut
+without. **Recommended for everyone on 2.0.0 or later.** From 2.3.0 there is nothing to change.
+From 2.2.0, read the 2.3.0 upgrade notes below.
+
+### Fixed
+
+- **A backend read that timed out could be completed by the kernel after its memory was freed.**
+  Four places stopped waiting for a read at its deadline and then dropped the connection with the
+  read still pending:
+  - the proxy, when a backend sends nothing for 30 s or the request deadline passes
+  - the vLLM metrics scrape (200 ms, on by default)
+  - Ranvier Local's port scan
+  - the alignment probe added in 2.3.0
+
+  The other three date from 2.0.0. It affects Seastar's linux-aio and io_uring I/O backends, not
+  epoll. The read is now cancelled and finished before the connection goes away. Timeouts and
+  their error handling are unchanged. Found by reading the code; no crash has been traced to it.
+  BACKLOG §31.
+
+### Changed
+
+- CI's integration run includes the KV-event alignment probe suite, which also covers a backend
+  that accepts a probe or scrape and never answers.
+
+## [2.3.0] - 2026-12-26
+
+Cache-event release. vLLM's native KV-event stream, which tells the router exactly which
+backend holds which prefix, now works against a stock vLLM. The 2.2.0 subscriber could not
+read vLLM's default event format. Ranvier also checks that it tokenizes the way each backend
+does, and ignores the events of a backend where it does not. On CodeLlama-13B (8×A100, 20
+users, P99 time-to-first-token against a least-loaded router, median of three repeats) the
+stream reads **−18.1%** on the prefix set that fits the cache, or **−23.1%** with the new
+replication setting at 2. On the 50-prefix set, which does not fit, neither has a reliable
+effect (−1.7% and −6.4%). Both features are opt-in. Record:
+`docs/benchmarks/benchmark-results-current.md`. Also in this release: the `llama2` chat
+template, the `least_loaded` routing mode, and corrected install steps.
+
+### Upgrade notes
+
+**From 2.2.0 with `kv_events` off (the default): nothing to change.** No routing default
+changed, no config key was renamed or removed, and the gossip and SQLite formats are the same.
+
+With `kv_events.enabled: true`:
+
+| Key | 2.2.0 | 2.3.0 | Env to restore 2.2.0 |
+|-----|-------|-------|----------------------|
+| `kv_events.materialize_routes` | `true` | `false` | `RANVIER_KV_EVENTS_MATERIALIZE=true` |
+| `kv_events.alignment_probe` | did not exist | `quarantine` | `RANVIER_KV_EVENTS_ALIGNMENT_PROBE=off` |
+
+- Set `assets.tokenizer_path` to the served model's own `tokenizer.json` and
+  `assets.chat_template_format` to its template. With the bundled GPT-2 tokenizer or no
+  template, no event can match a request; Ranvier warns at startup and quarantines the stream.
+- The probe sends `POST /tokenize` to each backend with a live stream, once per engine start or
+  cache clear, and retries failures with backoff. A backend without that endpoint keeps its
+  stream and is reported as `unsupported`.
+- A cache hit whose home backend has evicted the prefix is no longer placed somewhere new. It
+  goes to another backend that holds the prefix, or stays home. Dashboards built on
+  `router_native_verified_evictions_total` should read `router_native_holder_redirects_total`
+  and `router_native_verified_cold_honored_total` instead.
+
+From 2.1.0, read the 2.2.0 upgrade notes too: five routing defaults changed there.
+
+### Known issues
+
+- **Fixed in 2.3.1.** When a backend accepts a connection and then does not answer before the
+  timeout, the proxy, the vLLM metrics scrape, Ranvier Local's port scan and the new alignment
+  probe each drop the connection with a read still pending. With Seastar's linux-aio and io_uring
+  I/O backends the kernel can complete that read after its memory is freed. All but the probe have
+  done this since 2.0.0.
+- The `v2.3.0` tag predates these notes, so its own README, Helm chart and CHANGELOG still name
+  2.2.0 as the latest release. The code is what is described here.
+
+### Measurement status
+
+- **Measured on 8×A100, October 2026, CodeLlama-13B at 20 users, three repeats:** the
+  KV-event stream with the `llama2` template, and replication at `max_holders: 2`. The
+  stream-off control for those runs is a single repeat.
+- **Unchanged from 2.2.0:** the routing defaults. Their numbers come from the 2.2.0 image and
+  were not re-run on this release.
+- **Not yet run against a real vLLM:** the alignment probe, which merged after the last GPU
+  session. It has unit tests and an integration test against a mock backend.
+- **Not yet exercised on GPU hardware, ship as experimental:** the KV-event stream with any
+  model or template other than CodeLlama-13B with `llama2`; Kimi (Moonshot) templates;
+  prefill/decode pool roles; the Endpoint-Picker mode.
+
 ### Added
 - Backend alignment probe for the native KV-event stream (BACKLOG §30,
   `kv_events.alignment_probe: quarantine | warn | off`, env `RANVIER_KV_EVENTS_ALIGNMENT_PROBE`,
@@ -88,13 +177,100 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   least_loaded` runs it as the baseline arm, `bench-runner.sh --suite baseline` runs the
   fitted 13B 20u and 30u rows against it, and the compare header names the arm. Not a
   recommended production mode.
-
-### Added
 - `bench-runner.sh --suite saturation`: the fitted 13B 30u/30m row vs `least_loaded` at
   `--bounded-load-epsilon 0.5` and `0.25`, plus the 50-prefix 20u row vs `least_loaded`, three
   repeats each (~8 h). Asks whether a tighter divert cap recovers the saturation tail the
   baseline suite found prefix routing does not have over least-loaded, without giving back P50
   and KV; the pre-registered reading is in the suite's help text and the results doc.
+
+### Changed
+- `kv_events.materialize_routes` defaults to **off** (was on). Measured 2026-10-13 on 8×A100
+  (13B, 20 users, 16 prefixes vs `least_loaded`, verified-cold policy): every repeat in which
+  the Ranvier nodes started in front of backends holding the previous arm's history regressed
+  P99 by 12–73 points (+73.0, +25.7, +24.6, +12.5) with 3.4× the materialized routes, while the
+  repeats starting against fresh publishers sat at the stream-off control. With materialization
+  off and the same replay still applied (1.6 M ops), three repeats of the fitted 20u row read
+  −13.2 / −10.1 / −12.7% against a control of −12.5%. The replayed `BlockStored` history
+  materializes a route for every prefix head at whichever backend last stored it before
+  placement has seen a request; those routes capture the first requests and the homes for the
+  run are set by replay order. The same thing would happen to a production node restarting in
+  front of warm backends. `RANVIER_KV_EVENTS_MATERIALIZE=true` / `materialize_routes: true`
+  turns it back on for fleets where other frontends compute prefixes nothing else will learn.
+  The benchmark compose default and `bench.sh --kv-events-materialize` follow.
+- A verified-cold ART hit (the native KV-event index shows the home backend no longer holds
+  the request's prefix) is no longer downgraded to miss placement. First live-stream runs
+  (2026-10-10/11, kvevents run 1 and the kvablate ablation, 13B 20u fitted set vs
+  `least_loaded`) showed why: the downgrade re-placed the prefix on the least-loaded backend
+  and re-learned it there, so every evicted block became a home migration plus a cold prefill,
+  about 110 per 10-minute arm on 16 prefixes; KV hits fell from 68% to 22–27%, the per-backend
+  Gini rose from 0.08 to 0.14–0.19 and P99 went from −12% to +77…+188% against least-loaded,
+  with materialization off (+163%), the index depth raised to 4096 (+77%) or both (+188%)
+  making no difference. The exact signal is now used the other way round: the request goes to another
+  live backend the index shows holding the prefix, as a verified hit that becomes the learned
+  home (`router_native_holder_redirects_total`), or with no other holder stays on the home to
+  re-prefill (`router_native_verified_cold_honored_total`), which is the stream-off behaviour.
+  The load divert cap applies afterwards as for any hit. `router_native_verified_evictions_total`
+  stays for compatibility and reads 0 from the native path.
+- `bench.sh --compare` resets every vLLM backend's prefix cache (`POST /reset_prefix_cache`)
+  before each arm, so the arm that runs second no longer inherits the first arm's warm KV
+  (on 8B/20u the prefix-first repeats read ~9 points weaker for that reason on both
+  2026-10-01 and 2026-10-06). `--no-kv-reset` keeps the old carry-over; the compare header
+  records which behaviour a run had and how many backends acknowledged the reset.
+- `results_parser.py aggregate` reads each repeat's arm order from its manifest and prints
+  rr-first and prefix-first medians beside the overall verdict (also in the JSON as
+  `by_arm_order`), so an order effect shows in the aggregate instead of needing the compare
+  files read by hand.
+- `bench-runner.sh`: the `fitted` suite gains a 13B 30 users / 30 min row (16 prefixes ×
+  2000–4000 tokens) so the high-load regime has a measurement without timeouts; the `epsilon`
+  and `placement` suites are labelled historical (ε 1.0 and least-loaded placement ship since
+  2.2.0).
+
+### Fixed
+- Native verified residency no longer treats a backend's absence from the index as an
+  eviction unless its stream has been seen in full since a known-empty cache. Freshness only
+  proved the subscription was alive: the subscriber's heartbeat restored it within five
+  seconds of a stream reset, over an index the reset had just purged, and a Ranvier node that
+  started against warm backends backfilled only what vLLM's replay buffer still held. In both
+  cases every warm prefix the index no longer listed read as "verified evicted", and under the
+  2026-10-11 policy a hit on such a home was redirected to another holder and its learned home
+  moved. The subscriber now emits a COMPLETE op when a connect-backfill starts at the
+  publisher's sequence 0 or a live frame carries sequence 0; AllBlocksCleared also grants
+  completeness and a RESET revokes it. Presence still needs only freshness. Absence on an
+  incomplete stream uses the probabilistic gate (`router_native_absence_untrusted_total`);
+  `router_native_stream_completes_total` counts completions. Benchmark arms are unaffected:
+  bench.sh resets every vLLM cache while Ranvier is stopped, and each arm's backfill replays
+  that AllBlocksCleared.
+- A holder redirect now requires the holder's own native stream to be fresh. The index also
+  holds learned-route claims, so a backend without a fresh stream could be picked as a
+  "verified holder" on a route claim alone (mixed fleets, or a backend whose stream lapsed).
+- Verified residency is skipped beyond the native index's depth. The ledger tracks a backend's
+  block chains only to `kv_events.max_indexed_token_depth` tokens (2,048), but the ART hit
+  was checked at the request's routing depth, which with prefix-boundary detection is the
+  whole system prompt (2,000–4,000 tokens on the fitted set); past the indexed depth the
+  prefix is absent by construction and every such hit was downgraded as "verified evicted".
+  The router now mirrors the depth (`routing.kv_native_indexed_depth`) and uses the
+  probabilistic gate for deeper hits, counting them in
+  `router_native_verified_depth_skips_total` (also printed by the compare). Found on the
+  first live-stream run (kvevents run 1, 2026-10-10).
+- Native KV-event stream, first hardware contact (2026-10-10, vLLM 0.15.1): three defects, each
+  of which alone kept `router_native_kv_ops_total` at zero. (1) `bench.sh --kv-events` passed
+  `tcp://0.0.0.0:<port>` as the publisher endpoint; vLLM binds only when the endpoint contains
+  `*` and connect()s otherwise, so the PUB socket never listened. The endpoint is now
+  `tcp://*:<port>` and bench.sh checks that every publisher port is listening once vLLM is
+  healthy. (2) The subscriber's replay request was the bare 8-byte sequence; vLLM's ROUTER
+  handler expects the REQ-style envelope and logged every request as "Invalid replay request",
+  so every connect-backfill and gap repair failed. The DEALER now sends the empty delimiter frame
+  first. (3) The decoder accepted only integer block hashes; vLLM publishes 32-byte sha256 BIN
+  hashes by default (ints only with `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=1`). The decoder now
+  accepts both and folds bytes to the same low-64-bit key vLLM's int conversion produces, so a
+  stream with either encoding addresses the same ledger entries; bench.sh also sets the int
+  variable on the vLLM it launches. The two kvevents-suite runs made before the fix are valid
+  control repeats without the stream (fitted 13B 20u vs least-loaded, P99 −13.2 / −12.5%).
+- `bench.sh` launches vLLM with `VLLM_SERVER_DEV_MODE=1`: vLLM serves `POST /reset_prefix_cache`
+  only as a development endpoint behind that variable, so the between-arm KV reset (see
+  Changed) returned 404 on vLLM 0.15.1 and the arms still carried KV over (first
+  seen on the 2026-10-08 baseline suite; its compare headers record `0/8` acknowledged). The
+  404 warning now says what to set on externally managed backends.
 
 ### Documentation
 - Install steps corrected. The Ranvier Local guide no longer offers a Homebrew formula or a release
@@ -151,99 +327,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   −9…−16%, KV 3–5×, fewer timeouts and flat throughput; the carry-over repeat's parity of
   2026-10-08 was the inherited cache. README, results doc, strategic assessment and BACKLOG §27
   (new item: holder-aware divert) updated.
-
-### Changed
-- `kv_events.materialize_routes` defaults to **off** (was on). Measured 2026-10-13 on 8×A100
-  (13B, 20 users, 16 prefixes vs `least_loaded`, verified-cold policy): every repeat in which
-  the Ranvier nodes started in front of backends holding the previous arm's history regressed
-  P99 by 12–73 points (+73.0, +25.7, +24.6, +12.5) with 3.4× the materialized routes, while the
-  repeats starting against fresh publishers sat at the stream-off control. With materialization
-  off and the same replay still applied (1.6 M ops), three repeats of the fitted 20u row read
-  −13.2 / −10.1 / −12.7% against a control of −12.5%. The replayed `BlockStored` history
-  materializes a route for every prefix head at whichever backend last stored it before
-  placement has seen a request; those routes capture the first requests and the homes for the
-  run are set by replay order. The same thing would happen to a production node restarting in
-  front of warm backends. `RANVIER_KV_EVENTS_MATERIALIZE=true` / `materialize_routes: true`
-  turns it back on for fleets where other frontends compute prefixes nothing else will learn.
-  The benchmark compose default and `bench.sh --kv-events-materialize` follow.
-- A verified-cold ART hit (the native KV-event index shows the home backend no longer holds
-  the request's prefix) is no longer downgraded to miss placement. First live-stream runs
-  (2026-10-10/11, kvevents run 1 and the kvablate ablation, 13B 20u fitted set vs
-  `least_loaded`) showed why: the downgrade re-placed the prefix on the least-loaded backend
-  and re-learned it there, so every evicted block became a home migration plus a cold prefill,
-  about 110 per 10-minute arm on 16 prefixes; KV hits fell from 68% to 22–27%, the per-backend
-  Gini rose from 0.08 to 0.14–0.19 and P99 went from −12% to +77…+188% against least-loaded,
-  with materialization off (+163%), the index depth raised to 4096 (+77%) or both (+188%)
-  making no difference. The exact signal is now used the other way round: the request goes to another
-  live backend the index shows holding the prefix, as a verified hit that becomes the learned
-  home (`router_native_holder_redirects_total`), or with no other holder stays on the home to
-  re-prefill (`router_native_verified_cold_honored_total`), which is the stream-off behaviour.
-  The load divert cap applies afterwards as for any hit. `router_native_verified_evictions_total`
-  stays for compatibility and reads 0 from the native path.
-
-### Fixed
-- Native verified residency no longer treats a backend's absence from the index as an
-  eviction unless its stream has been seen in full since a known-empty cache. Freshness only
-  proved the subscription was alive: the subscriber's heartbeat restored it within five
-  seconds of a stream reset, over an index the reset had just purged, and a Ranvier node that
-  started against warm backends backfilled only what vLLM's replay buffer still held. In both
-  cases every warm prefix the index no longer listed read as "verified evicted", and under the
-  2026-10-11 policy a hit on such a home was redirected to another holder and its learned home
-  moved. The subscriber now emits a COMPLETE op when a connect-backfill starts at the
-  publisher's sequence 0 or a live frame carries sequence 0; AllBlocksCleared also grants
-  completeness and a RESET revokes it. Presence still needs only freshness. Absence on an
-  incomplete stream uses the probabilistic gate (`router_native_absence_untrusted_total`);
-  `router_native_stream_completes_total` counts completions. Benchmark arms are unaffected:
-  bench.sh resets every vLLM cache while Ranvier is stopped, and each arm's backfill replays
-  that AllBlocksCleared. Static analysis; not yet built or run.
-- A holder redirect now requires the holder's own native stream to be fresh. The index also
-  holds learned-route claims, so a backend without a fresh stream could be picked as a
-  "verified holder" on a route claim alone (mixed fleets, or a backend whose stream lapsed).
-- Verified residency is skipped beyond the native index's depth. The ledger tracks a backend's
-  block chains only to `kv_events.max_indexed_token_depth` tokens (2,048), but the ART hit
-  was checked at the request's routing depth, which with prefix-boundary detection is the
-  whole system prompt (2,000–4,000 tokens on the fitted set); past the indexed depth the
-  prefix is absent by construction and every such hit was downgraded as "verified evicted".
-  The router now mirrors the depth (`routing.kv_native_indexed_depth`) and uses the
-  probabilistic gate for deeper hits, counting them in
-  `router_native_verified_depth_skips_total` (also printed by the compare). Found on the
-  first live-stream run (kvevents run 1, 2026-10-10).
-- Native KV-event stream, first hardware contact (2026-10-10, vLLM 0.15.1): three defects, each
-  of which alone kept `router_native_kv_ops_total` at zero. (1) `bench.sh --kv-events` passed
-  `tcp://0.0.0.0:<port>` as the publisher endpoint; vLLM binds only when the endpoint contains
-  `*` and connect()s otherwise, so the PUB socket never listened. The endpoint is now
-  `tcp://*:<port>` and bench.sh checks that every publisher port is listening once vLLM is
-  healthy. (2) The subscriber's replay request was the bare 8-byte sequence; vLLM's ROUTER
-  handler expects the REQ-style envelope and logged every request as "Invalid replay request",
-  so every connect-backfill and gap repair failed. The DEALER now sends the empty delimiter frame
-  first. (3) The decoder accepted only integer block hashes; vLLM publishes 32-byte sha256 BIN
-  hashes by default (ints only with `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=1`). The decoder now
-  accepts both and folds bytes to the same low-64-bit key vLLM's int conversion produces, so a
-  stream with either encoding addresses the same ledger entries; bench.sh also sets the int
-  variable on the vLLM it launches. The two kvevents-suite runs made before the fix are valid
-  control repeats without the stream (fitted 13B 20u vs least-loaded, P99 −13.2 / −12.5%).
-- `bench.sh` launches vLLM with `VLLM_SERVER_DEV_MODE=1`: vLLM serves `POST /reset_prefix_cache`
-  only as a development endpoint behind that variable, so the between-arm KV reset added in
-  the previous entry returned 404 on vLLM 0.15.1 and the arms still carried KV over (first
-  seen on the 2026-10-08 baseline suite; its compare headers record `0/8` acknowledged). The
-  404 warning now says what to set on externally managed backends.
-
-### Changed
-- `bench.sh --compare` resets every vLLM backend's prefix cache (`POST /reset_prefix_cache`)
-  before each arm, so the arm that runs second no longer inherits the first arm's warm KV
-  (on 8B/20u the prefix-first repeats read ~9 points weaker for that reason on both
-  2026-10-01 and 2026-10-06). `--no-kv-reset` keeps the old carry-over; the compare header
-  records which behaviour a run had and how many backends acknowledged the reset.
-- `results_parser.py aggregate` reads each repeat's arm order from its manifest and prints
-  rr-first and prefix-first medians beside the overall verdict (also in the JSON as
-  `by_arm_order`), so an order effect shows in the aggregate instead of needing the compare
-  files read by hand.
-- `bench-runner.sh`: the `fitted` suite gains a 13B 30 users / 30 min row (16 prefixes ×
-  2000–4000 tokens) so the high-load regime has a measurement without timeouts; the `epsilon`
-  and `placement` suites are labelled historical (ε 1.0 and least-loaded placement ship since
-  2.2.0).
-
-### Documentation
 - Standard 50-prefix matrix re-measured at three repeats on the 2.2.0 image (2026-10-06):
   P99 TTFT vs round-robin −26.7% (8B 20u), −14.1% (13B 30u, timeouts both arms), −21.0%
   (13B 20u, was +11.0%), −38.8% (13B 10u, was no reliable effect); every repeat improved.

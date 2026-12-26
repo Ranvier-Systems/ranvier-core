@@ -2,7 +2,7 @@
 
 > **Architectural Gap Analysis**
 > Generated: 2025-12-27 | Reorganized: 2026-03-22
-> Current State: 2.1.0 released 2026-04-11; `main` carries unreleased changes (CHANGELOG `[Unreleased]`); single maintainer. The citable GPU headline is the 2026-07-13 50-prefix re-baseline (§25), not the deprecated 5-prefix figures.
+> Current State: 2.3.1 (CHANGELOG `[2.3.1]`); single maintainer. The citable GPU results are the October 2026 campaigns (README, `docs/benchmarks/benchmark-results-current.md`), not July 2026 (§25) or the 5-prefix figures.
 
 This document tracks **open** backlog items for Ranvier Core v1.0.
 Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
@@ -41,6 +41,7 @@ Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
 28. [Hot-Prefix Replication by Diversion (2026-10-14)](#28-hot-prefix-replication-by-diversion-2026-10-14)
 29. [Token Alignment for the Native KV-Event Stream (2026-10-16)](#29-token-alignment-for-the-native-kv-event-stream-2026-10-16)
 30. [Backend Alignment Probe for the Native KV-Event Stream (2026-10-18)](#30-backend-alignment-probe-for-the-native-kv-event-stream-2026-10-18)
+31. [2.3.0 Pre-Release Review (2026-12-26)](#31-230-pre-release-review-2026-12-26)
 
 ---
 
@@ -2368,7 +2369,8 @@ whitespace, a code fence, non-ASCII. `tests/tokenizer_parity/llama2_tokenizer_pa
   sandbox); the mock image installs `pyzmq==26.2.0`; compose enables `kv_events` on node 1 only and
   binds the publisher on backend1. `test_kv_alignment_probe.py` registers its own backend id with
   `kv_events_port`, waits for `misaligned@0` + quarantined, then switches to 404, clears, and waits
-  for `unsupported` with the quarantine lifted. Added to `test-integration-full` and `-fast`.
+  for `unsupported` with the quarantine lifted. Added to `test-integration-full` and `-fast`, and to
+  the CI list in `integration-tests.yml` with the 2.3.0 release (it was missing there).
 
 #### Step 6: Documentation
 - **Files:** `docs/internals/cache-residency-routing.md` ("Self-checks": the probe first, then
@@ -2412,10 +2414,46 @@ whitespace, a code fence, non-ASCII. `tests/tokenizer_parity/llama2_tokenizer_pa
 Steps 1–2 can land in one PR (logic + I/O, warn-only behaviour), 3–6 in a second.
 
 ### Post-Implementation
-- [ ] `/review` (Hard Rules) on Steps 2–3: shard-0 I/O in HealthService and the hot-path check.
+- [x] `/review` (Hard Rules) on Steps 2–3 (2026-12-26, with the 2.3.0 release): one finding, the
+      abandoned read on timeout, shared with two older call sites (§31).
 - [ ] `/doc` after Step 6.
 - [ ] Deferred gates (developer's Docker): `make test-unit` after Steps 1, 3; `make lint`;
       `make test-integration-fast` after Step 5.
+
+---
+
+## 31. 2.3.0 Pre-Release Review (2026-12-26)
+
+Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was built.
+
+- [x] **[HIGH] Do not destroy a socket with a read still pending on it.** Fixed in 2.3.1. Four call
+      sites wrapped `in.read()` in `with_timeout`, then destroyed the connection when it fired:
+      `HttpController::stream_backend_response` (30 s per chunk, or the request deadline),
+      `HealthService::scrape_vllm_metrics` (200 ms, on by default),
+      `LocalDiscoveryService::http_get_local` (Ranvier Local's port scan) and
+      `AlignmentProber::post_tokenize`. The review missed the proxy; it turned up while fixing the
+      other three. `with_timeout` does not cancel the read. In the pinned Seastar (`837ecedb`),
+      `input_stream::close()` only calls `shutdown(SHUT_RD)`, which makes the pending poll or recv
+      complete, and the caller freed the state before the reactor collected that completion (the
+      proxy skipped even the close: `ConnectionBundle::close()` is a no-op once `is_valid` is false):
+      - **linux-aio:** `reactor_backend_aio::forget()` deletes the `aio_pollable_fd_state` that holds
+        the `pollable_fd_state_completion` the kernel event points at; `complete_with()` then runs on
+        freed memory.
+      - **io_uring:** the recv completion owns its buffer, but its continuations capture the freed
+        `posix_data_source_impl` and `input_stream` and write `_config` and `_eof`.
+      - **epoll:** safe; deleting the fd state breaks the promise and the continuations never run.
+
+      Trigger: a backend that accepts the connection and then stalls. No crash has been traced to it;
+      the freed block is usually still intact when the event arrives. All but the probe date from
+      2.0.0.
+      **Fix:** `read_with_deadline()` (`src/deadline_read.hpp`). At the deadline it shuts down the
+      socket's input, waits for the read to complete, and only then reports the timeout. The other
+      `with_timeout` uses in `src/` wrap connects, DNS lookups and gates, not socket reads.
+- [ ] **Gate for the fix (needs a build).** `make sanitize-test`, which now includes
+      `deadline_read_test` (a reactor test against a silent loopback peer), and
+      `test_kv_alignment_probe.py::test_03` (a backend that never answers `/tokenize` or `/metrics`).
+      The proxy path is covered by the `timeout` failure mode in `test_health_circuit_breaker.py`,
+      which is not in the CI list.
 
 ---
 

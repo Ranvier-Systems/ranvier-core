@@ -20,13 +20,15 @@ Start Ranvier with Docker:
 
 ```bash
 docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 \
-  ghcr.io/ranvier-systems/ranvier:2.2.0
+  ghcr.io/ranvier-systems/ranvier:2.3.1
 ```
 
-`2.2.0` is the latest release (2026-10-06). The `:latest` tag tracks `main`, which carries
-unreleased changes; read [CHANGELOG → Unreleased](CHANGELOG.md#unreleased) before using it.
-Upgrading from 2.1.0 changes five routing defaults; see
-[CHANGELOG → 2.2.0 → Upgrade notes](CHANGELOG.md#220---2026-10-06).
+`2.3.1` is the latest release (2026-12-26): 2.3.0 plus one memory-safety fix. The `:latest` tag
+tracks `main`, which carries unreleased changes; read
+[CHANGELOG → Unreleased](CHANGELOG.md#unreleased) before using it.
+Upgrading from 2.2.0 changes no routing default; see
+[CHANGELOG → 2.3.0 → Upgrade notes](CHANGELOG.md#230---2026-12-26). From 2.1.0, five changed; read the
+[2.2.0 upgrade notes](CHANGELOG.md#220---2026-10-06) as well.
 
 It starts with built-in defaults and no backends. Register each of your LLM servers, using an
 address the container can reach:
@@ -86,9 +88,9 @@ Figures from the superseded February and July 2026 campaigns (such as "58–98% 
 
 ## Benchmark Results
 
-Four campaigns have been run on 8×A100 hardware. **The October 2026 results are the citable ones:** the current-defaults table for what 2.2.0 does, the October 1 re-baseline for the previous defaults it replaced. The July 2026 campaign was measured before a tooling audit found that its arms were not isolated (routing state carried across arms, different prefixes per arm) and its labels were wrong (event counts as req/s, route consistency as "cache hit"); only its 8B row reproduced on fixed tooling, and its 13B rows (including a +29% P99 regression at 10 users) did not. The February 2026 numbers came from a 5-prefix synthetic workload that the project's own methodology review found manufactures much of the headline win. Neither earlier campaign should be quoted as expected results.
+Four campaigns have been run on 8×A100 hardware. **The October 2026 results are the citable ones:** the current-defaults table for what 2.2.0 and 2.3.0 do (same defaults, measured on the 2.2.0 image), the October 1 re-baseline for the previous defaults it replaced. The July 2026 campaign was measured before a tooling audit found that its arms were not isolated (routing state carried across arms, different prefixes per arm) and its labels were wrong (event counts as req/s, route consistency as "cache hit"); only its 8B row reproduced on fixed tooling, and its 13B rows (including a +29% P99 regression at 10 users) did not. The February 2026 numbers came from a 5-prefix synthetic workload that the project's own methodology review found manufactures much of the headline win. Neither earlier campaign should be quoted as expected results.
 
-### Current routing defaults (2.2.0, measured October 2026)
+### Current routing defaults (since 2.2.0, measured October 2026)
 
 Under the previous defaults (next section) CodeLlama-13B regressed at 20 users in every campaign. The cause was the divert policy, not prefix affinity: bounded-load diversion read a 5-second-stale GPU score plus one shard's share of a node's in-flight count, and at ε 0.25 it diverted 25–30% of requests without reaching the tail. The defaults now read the node's live in-flight count, divert only at twice the mean (ε 1.0), and place new prefixes least-loaded with cluster-wide convergence. Same fleet and method as the re-baseline. The first table is the standard 50-prefix matrix (the same four rows as the re-baseline below) re-run at three repeats on the 2.2.0 image; the second is the fitted prefix set (16 prefixes × 2,000–4,000 tokens) from the diagnosis.
 
@@ -162,11 +164,18 @@ See the [Benchmark Guide](docs/benchmarks/benchmark-guide-8xA100.md) for methodo
 
 ## Architecture & Capabilities
 
+**Shipped in 2.3.0 (2026-12-26):**
+- Native vLLM KV-event stream that works against a stock vLLM (the 2.2.0 subscriber could not read its default event format), with routing that no longer moves a prefix just because its home evicted it; opt-in, measured in [Benchmark Results](#benchmark-results)
+- An alignment probe that asks each backend's `/tokenize` whether it agrees with Ranvier's tokens, and ignores the events of a backend that does not (not yet run against a real vLLM)
+- Replication by diversion: a hot prefix's overflow builds and reuses a second copy (`routing.replication.max_holders`, off by default)
+- `llama2` chat template (Llama 2 chat, CodeLlama Instruct), and a `least_loaded` routing mode as a no-affinity baseline
+- `kv_events_port` on `POST /admin/backends`, to turn the stream on for a backend registered at runtime
+
 **Shipped in 2.2.0 (2026-10-06):**
 - Routing defaults that read the node's live in-flight count, divert only at twice the mean, and place new prefixes least-loaded with cluster-wide convergence; measured in [Benchmark Results](#benchmark-results)
 - A unified weighted route scorer replacing the sequential override chain, with per-signal weights
 - Gateway API Inference Extension Endpoint-Picker mode (build-gated, off by default), with an integration test and an overhead microbenchmark
-- Native vLLM KV-event subscriber: verified residency, route materialization and replay (opt-in; the 2.2.0 version does not work with vLLM's default event format, fixed on `main`)
+- Native vLLM KV-event subscriber: verified residency, route materialization and replay (opt-in; does not work with vLLM's default event format, use 2.3.0 or later)
 - Disaggregated prefill/decode pool roles (opt-in, not yet exercised on GPU hardware)
 - Embeddability seams: request-admission policy, usage-ledger sink, response-side usage accounting, OpenTelemetry GenAI semantic conventions
 - Kimi (Moonshot) chat-template support with a tokenizer-parity harness (not yet exercised on GPU hardware)
@@ -180,7 +189,7 @@ See the [Benchmark Guide](docs/benchmarks/benchmark-guide-8xA100.md) for methodo
 - Ranvier Local: discovery of local backends such as Ollama and LM Studio
 - Kubernetes EndpointSlice discovery and a Helm chart
 
-**Measurement status of 2.2.0:** the routing defaults, placement and scorer were measured on 8×A100 in October 2026 (three repeats for 13B/20 users, one confirmation repeat for the other rows). The opt-in features (Endpoint Picker mode, the KV-event subscriber, pool roles, Kimi templates) were off in those campaigns and have not been exercised on GPU hardware; they ship as experimental. The KV-event subscriber has since been fixed and measured on `main`; see [Benchmark Results](#benchmark-results). See also [CHANGELOG → 2.2.0 → Measurement status](CHANGELOG.md#220---2026-10-06).
+**Measurement status of 2.3.0:** the routing defaults are 2.2.0's, measured on 8×A100 with the 2.2.0 image at three repeats per row and not re-run on this release. The KV-event stream and replication were measured on CodeLlama-13B with the `llama2` template only, at three repeats. The alignment probe merged after the last GPU session. Endpoint Picker mode, pool roles, Kimi templates, and the stream with any other model have not been exercised on GPU hardware; they are opt-in and ship as experimental. See also [CHANGELOG → 2.3.0 → Measurement status](CHANGELOG.md#230---2026-12-26).
 
 The roadmap that produced 2.0.0 is in [VISION.md](docs/architecture/VISION.md).
 
@@ -227,8 +236,7 @@ backends:
 ### Exact cache tracking from vLLM (opt-in)
 
 Ranvier can follow vLLM's own cache events instead of estimating what each backend holds. **This
-needs the `:latest` image (or a build of `main`) until the next release:** the subscriber in 2.2.0
-cannot read vLLM's default event format. Start each vLLM with prefix caching and an event publisher:
+needs 2.3.0 or later:** the subscriber in 2.2.0 cannot read vLLM's default event format. Start each vLLM with prefix caching and an event publisher:
 
 ```bash
 python -m vllm.entrypoints.openai.api_server --enable-prefix-caching \
@@ -294,7 +302,7 @@ Pre-built images are available on GitHub Container Registry (linux/amd64, linux/
 
 ```bash
 # Pull the latest release
-docker pull ghcr.io/ranvier-systems/ranvier:2.2.0
+docker pull ghcr.io/ranvier-systems/ranvier:2.3.1
 
 # Pull whatever is on main (unreleased; see CHANGELOG → Unreleased)
 docker pull ghcr.io/ranvier-systems/ranvier:latest
@@ -303,7 +311,7 @@ docker pull ghcr.io/ranvier-systems/ranvier:latest
 docker pull ghcr.io/ranvier-systems/ranvier:sha-abc1234
 
 # Run with required IPC_LOCK capability
-docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 ghcr.io/ranvier-systems/ranvier:2.2.0
+docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 ghcr.io/ranvier-systems/ranvier:2.3.1
 ```
 
 Build from source (optional):
@@ -386,7 +394,7 @@ See [Kubernetes Deployment Guide](docs/deployment/kubernetes.md) for detailed co
 
 ## Project status
 
-- **Latest release:** 2.2.0 (2026-10-06), on the [Releases page](https://github.com/Ranvier-Systems/ranvier-core/releases) and in [CHANGELOG.md](CHANGELOG.md). `main` carries unreleased work.
+- **Latest release:** 2.3.1 (2026-12-26), on the [Releases page](https://github.com/Ranvier-Systems/ranvier-core/releases) and in [CHANGELOG.md](CHANGELOG.md). `main` carries unreleased work.
 - **Maintainer:** one, part-time. Issues and pull requests are welcome; expect a response within a week rather than a day. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Security:** see [SECURITY.md](SECURITY.md) for how to report a vulnerability and for the known hardening gaps. In short: backend connections are not yet encrypted, so terminate TLS in front of Ranvier, and do not expose the metrics/admin port publicly.
 - **Provenance:** a large share of this codebase was written with AI coding agents working under the maintainer's direction and review. Every change goes through the same CI (unit tests, sanitizers, fuzzers) and the Seastar rules in `.dev-context/claude-context.md`, and contributions are held to the same bar whether or not an agent helped write them.

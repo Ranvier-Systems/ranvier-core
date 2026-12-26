@@ -22,7 +22,7 @@ Ranvier scans all six ports on startup and registers every server it finds.
 Ranvier ships as a Docker image (linux/amd64 and linux/arm64). There is no Homebrew formula or standalone binary yet.
 
 ```bash
-docker pull ghcr.io/ranvier-systems/ranvier:2.2.0
+docker pull ghcr.io/ranvier-systems/ranvier:2.3.1
 ```
 
 To build the image yourself instead, run this from a checkout of the repository (about 20 minutes) and use `ranvier:latest` as the image name below:
@@ -35,7 +35,7 @@ docker build -f Dockerfile.production -t ranvier:latest .
 
 ```bash
 docker run --rm --cap-add=IPC_LOCK --network=host \
-  ghcr.io/ranvier-systems/ranvier:2.2.0 ./ranvier_server --local
+  ghcr.io/ranvier-systems/ranvier:2.3.1 ./ranvier_server --local
 ```
 
 Keep `./ranvier_server` in the command: the image has no entrypoint, so anything after the image name replaces the default command.

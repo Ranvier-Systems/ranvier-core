@@ -14,7 +14,9 @@ unit tests plus the GPU check, Step 7):
   the backend as misaligned at token 0, reports it on /admin/backends/metrics
   and in the ``router_native_*_backends`` gauges, and quarantines it;
 * switching /tokenize to 404 and restarting the stream (an AllBlocksCleared)
-  re-probes: unsupported, and the quarantine lifts.
+  re-probes: unsupported, and the quarantine lifts;
+* a backend that accepts /tokenize and /metrics and never answers costs failed
+  probes and scrapes, not the router (BACKLOG section 31).
 
 Setup: node 1 runs with RANVIER_KV_EVENTS_ENABLED=true and backend1 binds the
 publisher on 5557 (docker-compose.test.yml). The test registers its own
@@ -129,6 +131,7 @@ class KvAlignmentProbeTest(ClusterTestCase):
                 requests.delete(f"{NODE1_API}/admin/backends?id={PROBE_BACKEND_ID}", timeout=10)
             _mock("/admin/kv-events?action=stop")
             _mock("/admin/tokenize-mode?mode=ids")
+            _mock("/admin/metrics-mode?mode=ok")
         except requests.exceptions.RequestException as e:
             print(f"    teardown: {e}")
         finally:
@@ -160,6 +163,39 @@ class KvAlignmentProbeTest(ClusterTestCase):
             sum_metric_by_substring(NODE1_METRICS, "router_native_quarantined_backends"), 0)
         self.assertGreaterEqual(
             sum_metric_by_substring(NODE1_METRICS, "router_native_unsupported_backends"), 1)
+
+    def test_03_hung_backend_times_out_and_router_survives(self):
+        """Reads that hit their deadline while the backend stays silent.
+
+        Each one used to be abandoned with its socket destroyed under it.
+        """
+        if _mock("/admin/metrics-mode?mode=ok").status_code != 200:
+            self.skipTest("mock backend image without /admin/metrics-mode")
+        failures = ("router_native_alignment_probes_failed_total",
+                    "health_vllm_scrapes_failed")
+        before = {m: sum_metric_by_substring(NODE1_METRICS, m) for m in failures}
+        self.assertEqual(_mock("/admin/tokenize-mode?mode=hang").status_code, 200)
+        self.assertEqual(_mock("/admin/metrics-mode?mode=hang").status_code, 200)
+        # A new epoch, so the probe re-runs against the silent endpoint.
+        self.assertEqual(_mock("/admin/kv-events?action=clear").status_code, 200)
+
+        deadline = time.time() + VERDICT_TIMEOUT_S
+        delta = {}
+        while time.time() < deadline:
+            # A crashed or restarted node fails here: the request errors, or the
+            # counters start again from zero and never pass the earlier values.
+            delta = {m: sum_metric_by_substring(NODE1_METRICS, m) - before[m]
+                     for m in failures}
+            if all(d >= 2 for d in delta.values()):
+                break
+            time.sleep(1.0)
+        self.assertTrue(all(d >= 2 for d in delta.values()),
+                        f"expected at least 2 timed-out probes and scrapes, got {delta}")
+
+        # The last verdict stands, and the node still answers.
+        entry = _backend_entry(PROBE_BACKEND_ID)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["kv_alignment"], "unsupported")
 
 
 if __name__ == "__main__":
