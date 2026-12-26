@@ -97,6 +97,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and KV; the pre-registered reading is in the suite's help text and the results doc.
 
 ### Documentation
+- Install steps corrected. The Ranvier Local guide no longer offers a Homebrew formula or a release
+  binary (neither exists), and its Docker command now names `./ranvier_server` (the image has no
+  entrypoint, so `--local` alone replaced the command). README: Quick Start shows registering
+  backends, the withdrawn "stream is neutral" reading gives way to the aligned 2026-10-17/18
+  results, and there are setup steps for `kv_events`. `ranvier.yaml.example` shows
+  `materialize_routes: false`, matching the default since 2026-10-13.
 - **Aligned native KV-event and replication results (2026-10-17/18, BACKLOG §29 Step 7, §28
   Step 8):** with the `llama2` template and the model's tokenizer, the stream improves the fitted
   13B 20u row from −6.4% P99 vs least-loaded (aligned keys, stream off) to −18.1% (3/3) and the

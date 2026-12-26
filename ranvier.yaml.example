@@ -153,7 +153,7 @@ routing:
 #   # routes (never overwriting locally-learned ones), so prefixes computed
 #   # without Ranvier's involvement become routable. The token cap bounds
 #   # per-chain retention on the subscriber thread.
-#   materialize_routes: true
+#   materialize_routes: false
 #   max_materialize_tokens: 128
 #   # Sequence-gap replay via the publisher's ROUTER socket (per-backend
 #   # kv_events_replay_port / ranvier.io/kv-events-replay-port). On connect,
