@@ -11,7 +11,7 @@ A local LLM server running on a standard port:
 | Ollama | 11434 |
 | vLLM | 8000 |
 | LM Studio | 1234 |
-| llama.cpp | 8080 (conflicts with Ranvier — use `--port` to change one) |
+| llama.cpp | 8080 (conflicts with Ranvier — start llama.cpp on 8000 with its `--port` flag) |
 | Text Generation WebUI | 5000 |
 | LocalAI | 3000 |
 
@@ -19,25 +19,28 @@ Ranvier scans all six ports on startup and registers every server it finds.
 
 ## Install
 
-Pick one:
+Ranvier ships as a Docker image (linux/amd64 and linux/arm64). There is no Homebrew formula or standalone binary yet.
 
 ```bash
-# Docker (quickest)
-docker run --cap-add=IPC_LOCK --network=host ghcr.io/ranvier-systems/ranvier --local
+docker pull ghcr.io/ranvier-systems/ranvier:2.2.0
+```
 
-# Homebrew (macOS/Linux)
-brew install ranvier-systems/tap/ranvier
+To build the image yourself instead, run this from a checkout of the repository (about 20 minutes) and use `ranvier:latest` as the image name below:
 
-# Binary (GitHub Releases)
-curl -fsSL https://github.com/ranvier-systems/ranvier-core/releases/latest/download/ranvier-linux-amd64 -o ranvier
-chmod +x ranvier
+```bash
+docker build -f Dockerfile.production -t ranvier:latest .
 ```
 
 ## Start
 
 ```bash
-ranvier --local
+docker run --rm --cap-add=IPC_LOCK --network=host \
+  ghcr.io/ranvier-systems/ranvier:2.2.0 ./ranvier_server --local
 ```
+
+Keep `./ranvier_server` in the command: the image has no entrypoint, so anything after the image name replaces the default command.
+
+`--network=host` lets Ranvier find servers on your machine, and works as is on Linux. If you can't use it, publish the ports instead (`-p 8080:8080 -p 9180:9180`) and register your servers by hand; see [No Backends Discovered](#troubleshooting-no-backends-discovered).
 
 Expected output:
 
@@ -66,12 +69,14 @@ If discovery finds backends, you'll also see lines like:
 INFO  ranvier.discovery - Discovered ollama on port 11434 (id=1000, models: [llama3.2:1b])
 ```
 
-Flags you might need:
+Server names in the log are guesses based mostly on the port, so vLLM on its default port 8000 can show up as `llamacpp`.
+
+Flags you might need, added to the end of the command above:
 
 ```bash
-ranvier --local --smp 2          # Use 2 cores (default: 1)
-ranvier --local --memory 512M    # More memory (default: 256M)
-ranvier --local --config my.yaml # Override specific settings
+./ranvier_server --local --smp 2          # Use 2 cores (default: 1)
+./ranvier_server --local --memory 512M    # More memory (default: 256M)
+./ranvier_server --local --config my.yaml # Override specific settings (mount the file into /app)
 ```
 
 ## Configure Your IDE

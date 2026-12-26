@@ -16,7 +16,7 @@ A high-performance LLM traffic controller that reduces GPU cache thrashing by ro
 
 ## Quick Start
 
-Run with Docker — no configuration needed:
+Start Ranvier with Docker:
 
 ```bash
 docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 \
@@ -28,7 +28,17 @@ unreleased changes; read [CHANGELOG → Unreleased](CHANGELOG.md#unreleased) bef
 Upgrading from 2.1.0 changes five routing defaults; see
 [CHANGELOG → 2.2.0 → Upgrade notes](CHANGELOG.md#220---2026-10-06).
 
-Point your client at `http://localhost:8080` and start sending requests.
+It starts with built-in defaults and no backends. Register each of your LLM servers, using an
+address the container can reach:
+
+```bash
+curl -X POST "http://localhost:8080/admin/backends?id=1&ip=10.0.0.11&port=8000"
+curl -X POST "http://localhost:8080/admin/backends?id=2&ip=10.0.0.12&port=8000"
+```
+
+Then point your client at `http://localhost:8080` and start sending requests. To use a
+[config file](#configuration) instead, mount it at `/app/ranvier.yaml`. For Ollama, LM Studio and
+other servers on your own machine, see [Ranvier Local](docs/guides/getting-started-local.md).
 For deployment options (Kubernetes, building from source), see [Deployment](#deployment) below.
 
 ---
@@ -63,7 +73,7 @@ Just as the **Nodes of Ranvier** allow biological signals to "jump" gaps (Saltat
 | **Per-request Routing Decision** | ~0.2 ms P50, ~10 ms P99 | Router-side time including tokenization (the P99 is boundary-detection tokenization); Prometheus histogram estimates from the October 2026 13B fitted suite, the same at 10 and 20 users ([raw compare files](docs/benchmarks/results/2026-10-02-fitted/)) |
 | **KV-cache hit rate vs round-robin** | 72% → 96% (8B); 7% → 26% (13B, 50-prefix set); 12% → 70% (13B, fitted set) | vLLM's own prefix-cache counter, token-level, median of three repeats |
 | **P99 TTFT vs round-robin** | −21% (8B) · −21% (13B, 20 users) · −39% (13B, 10 users) · −57% (13B, 20 users, fitted set) · −42% and +15% throughput (13B, 30 users, fitted set) | Median of three repeats, both arm orders; every repeat of every row improved. Earlier campaigns regressed the 13B rows; the diagnosis and every intermediate run are in [Benchmark Results](#benchmark-results) |
-| **vs a least-loaded router (no affinity)** | P50 −27 to −29% · throughput +6 to +9% · KV hit 3–4× · P99 −15% at 20 users, no reliable change at 30 users; **P99 +23%** where the fleet's cache cannot hold the prefix set (13B, 50-prefix set, 20 users), with P50 −9 to −16% and KV hit 3–5× | The no-affinity control (13B, three repeats each). Least-loaded alone removes most of the P99 tail against round-robin; what affinity adds is the prefill saved on every hit and the capacity it frees. In the eviction regime it loses the tail to a load balancer |
+| **vs a least-loaded router (no affinity)** | P50 −27 to −29% · throughput +6 to +9% · KV hit 3–4× · P99 −15% at 20 users, no reliable change at 30 users; **P99 +23%** where the fleet's cache cannot hold the prefix set (13B, 50-prefix set, 20 users), with P50 −9 to −16% and KV hit 3–5× | The no-affinity control (13B, three repeats each), with vLLM's KV-event stream off; [with it on](#benchmark-results) the +23% row shows no reliable effect. Least-loaded alone removes most of the P99 tail against round-robin; what affinity adds is the prefill saved on every hit and the capacity it frees. In the eviction regime it loses the tail to a load balancer |
 
 Figures from the superseded February and July 2026 campaigns (such as "58–98% cache hit rate", "~7 ms P50 overhead", "~2–16 ms overhead" and "+29% P99 at low load") are no longer quoted here; see [Benchmark Results](#benchmark-results) for why.
 
@@ -104,7 +114,16 @@ Twelve of twelve repeats of the standard matrix improved P99; the two rows that 
 
 **A tighter divert cap does not recover the saturation tail (October 9).** The same 30-user row with the prefix arm diverting at 1.5× the mean (`bounded_load_epsilon` 0.5) instead of 2× gave −7.3, +6.0, +1.3% P99 against least-loaded, still mixed, with KV hits down to 42–44%; at 1.25× (ε 0.25, the pre-2.2.0 default) it was +11.1, +4.8, +25.4%, a consistent regression, with KV 32–37%. Each tightening diverts more, spreads flatter, gives back KV and P50, and moves the tail the wrong way: a diverted hit arrives on the least-loaded backend as a miss, and at saturation every backend is already within a request or two of the mean. The default stays 2×. **In the eviction regime prefix routing loses the tail to a load balancer.** On the 50-prefix set at 20 users, with vLLM's cache reset before each arm, prefix routing is +22.9, +24.9, +21.7% P99 against least-loaded (3.3–3.4 s → 4.1–4.2 s of completed requests) while keeping P50 −9 to −16%, the KV hit rate 3–5× (7% → 23–32%), the same throughput and fewer timeouts (1.5–1.7% vs 1.8–2.1%); against round-robin the same row is −21%. Where the fleet's cache cannot hold the shared prefixes, the hits queue behind each other on the few backends that hold one, and that queue is the tail.
 
-**The native vLLM KV-event stream, first measured (October 10–13).** With vLLM publishing block-level cache events to Ranvier (`kv_events.enabled`, opt-in), the router knows exactly which backend holds which prefix instead of estimating it from the metrics scrape. The first live runs found three wire defects and one design error, all fixed: a verified-cold hit used to be re-placed, which turned every evicted block into a home migration (P99 +77 to +188% against least-loaded); and route materialization from the stream, on a node starting in front of warm backends, captured the first requests and set every prefix's home by replay order (+12 to +73%). With both corrected the stream is neutral on the fitted 20-user row, three repeats at −13.2 / −10.1 / −12.7% against least-loaded where the stream-off control is −12.5%, and neutral in the eviction regime too: three repeats on the 50-prefix row read +23.1 / +14.7 / +18.9% against least-loaded where the stream-off row is +22.9 / +24.9 / +21.7%, with the same P50, KV hit rate, timeouts and throughput. The stream never redirected a request to a second holder, because this workload gives every prefix one home and nothing creates a second; exact residency changed what the router knows, not what it can do about a hot prefix with a single holder. Materialization now defaults to off, and the stream stays opt-in. The open question in the eviction regime is replication, not the signal.
+**With vLLM's native KV-event stream on, the tail improves against least-loaded (October 17–18).** vLLM can publish block-level cache events, which tell the router exactly which backend holds which prefix instead of leaving it to estimate from the metrics scrape (`kv_events.enabled`, opt-in; [setup](#exact-cache-tracking-from-vllm-opt-in)). Same CodeLlama-13B fleet at 20 users, P99 TTFT against `least_loaded`, three repeats except where marked; replication (`routing.replication.max_holders: 2`) also lets a hot prefix's overflow build and use a second copy:
+
+| Prefix set | Stream off (one repeat) | Stream on | Stream on, replication 2 |
+|---|---|---|---|
+| Fitted | −6.4% | **−18.1%** median (−18.1, −21.8, −17.3), KV hit 70–74% | **−23.1%** median (−23.1, −24.2, −21.9), KV hit 80–82% |
+| 50-prefix (eviction regime) | +13.5% | −1.7% median (−1.7, −13.4, +4.0): no reliable effect | −6.4% median (+2.9, −6.4, −11.8): mixed |
+
+On the fitted set P50 stays −27 to −28% and throughput +7 to +8% with the stream on. In the eviction regime the stream removes the consistent regression above but does not turn it into a reliable win, and those P99s exclude 1.3–2.1% timeouts in both arms. The stream-off column is a single repeat, so it shows the direction of the stream's effect, not its size: three-repeat stream-off runs on the fitted set, made with the GPT-2 tokenizer described below, read −14.6% (above) and −12.5%, so the gain there is probably smaller than the table suggests. Both features stay off by default, and only this model has been measured with them.
+
+The stream works only when Ranvier produces the same token ids as the backend, which needs the model's own tokenizer and a matching chat template. Runs before October 17 used the bundled GPT-2 tokenizer and no template, so no event could match a routing key; this section previously read those runs as "the stream is neutral", and that reading is withdrawn.
 
 The request distribution across backends stays uneven under prefix affinity (Gini 0.09–0.12 vs 0.02–0.03 for round-robin); the tail was queue depth, not request count, and a divert policy that sees the queue live removes it without giving back affinity (route consistency 50–53%). Full record, counters and every intermediate leg: [benchmark-results-current.md](docs/benchmarks/benchmark-results-current.md).
 
@@ -123,7 +142,7 @@ The deciding variable is whether a backend's KV cache can hold its share of the 
 
 A follow-up "fitted" suite (October 2026) shrank the prefix set to 16 prefixes that fit the 13B cache. At 10 users prefix routing then improved P99 by 5.8% (median, all three repeats agreeing) with KV hits rising from 17% to 65%. At 20 users P99 still regressed by about 10% while P50 improved about 25%. With all load diversion switched off the regression stayed, which places the cause in prefix placement: hashing 16 prefixes onto 8 backends gave one backend four prefixes and another none, and the busiest backend's queue sets the tail. Least-loaded placement of new prefixes became part of the fix and is the default since 2.2.0; the rest of the diagnosis is in the current-defaults section above, and every run is in [benchmark-results-current.md](docs/benchmarks/benchmark-results-current.md).
 
-**What this does and does not show.** Prefix routing reliably improves tail latency for prefix-heavy traffic on a busy fleet whose caches can hold the hot set, and under the current defaults (above) it did so on every repeat of every configuration measured, including the 13B rows that regressed here. Affinity does concentrate requests unevenly across backends (the per-backend request Gini is 3–5× round-robin's in every prefix arm); what decides the tail is whether the divert policy sees the resulting queue live and acts only on a real one. The eviction regime (13B at 30 users, 50 prefixes) is still measured with timeouts in both arms, so its number is directional; the same load on the fitted set completes every request and improves P99 by 42%. It has not been compared head-to-head with other prefix-aware routers; against a least-loaded policy without affinity, see the current-defaults section above (prefix keeps P50, KV and throughput at every load, a further −15% P99 at moderate load, nothing reliable at saturation, and +23% P99 in the eviction regime).
+**What this does and does not show.** Prefix routing reliably improves tail latency for prefix-heavy traffic on a busy fleet whose caches can hold the hot set, and under the current defaults (above) it did so on every repeat of every configuration measured, including the 13B rows that regressed here. Affinity does concentrate requests unevenly across backends (the per-backend request Gini is 3–5× round-robin's in every prefix arm); what decides the tail is whether the divert policy sees the resulting queue live and acts only on a real one. The eviction regime (13B at 30 users, 50 prefixes) is still measured with timeouts in both arms, so its number is directional; the same load on the fitted set completes every request and improves P99 by 42%. It has not been compared head-to-head with other prefix-aware routers; against a least-loaded policy without affinity, see the current-defaults section above (prefix keeps P50, KV and throughput at every load, a further −15% P99 at moderate load, nothing reliable at saturation, and +23% P99 in the eviction regime, which the opt-in KV-event stream brings back to no reliable effect).
 
 ### February 2026 campaign (superseded)
 
@@ -147,7 +166,7 @@ See the [Benchmark Guide](docs/benchmarks/benchmark-guide-8xA100.md) for methodo
 - Routing defaults that read the node's live in-flight count, divert only at twice the mean, and place new prefixes least-loaded with cluster-wide convergence; measured in [Benchmark Results](#benchmark-results)
 - A unified weighted route scorer replacing the sequential override chain, with per-signal weights
 - Gateway API Inference Extension Endpoint-Picker mode (build-gated, off by default), with an integration test and an overhead microbenchmark
-- Native vLLM KV-event subscriber: verified residency, route materialization and replay (opt-in, not yet exercised on GPU hardware)
+- Native vLLM KV-event subscriber: verified residency, route materialization and replay (opt-in; the 2.2.0 version does not work with vLLM's default event format, fixed on `main`)
 - Disaggregated prefill/decode pool roles (opt-in, not yet exercised on GPU hardware)
 - Embeddability seams: request-admission policy, usage-ledger sink, response-side usage accounting, OpenTelemetry GenAI semantic conventions
 - Kimi (Moonshot) chat-template support with a tokenizer-parity harness (not yet exercised on GPU hardware)
@@ -161,7 +180,7 @@ See the [Benchmark Guide](docs/benchmarks/benchmark-guide-8xA100.md) for methodo
 - Ranvier Local: discovery of local backends such as Ollama and LM Studio
 - Kubernetes EndpointSlice discovery and a Helm chart
 
-**Measurement status of 2.2.0:** the routing defaults, placement and scorer were measured on 8×A100 in October 2026 (three repeats for 13B/20 users, one confirmation repeat for the other rows). The opt-in features (Endpoint Picker mode, the KV-event subscriber, pool roles, Kimi templates) were off in those campaigns and have not been exercised on GPU hardware; they ship as experimental. See [CHANGELOG → 2.2.0 → Measurement status](CHANGELOG.md#220---2026-10-06).
+**Measurement status of 2.2.0:** the routing defaults, placement and scorer were measured on 8×A100 in October 2026 (three repeats for 13B/20 users, one confirmation repeat for the other rows). The opt-in features (Endpoint Picker mode, the KV-event subscriber, pool roles, Kimi templates) were off in those campaigns and have not been exercised on GPU hardware; they ship as experimental. The KV-event subscriber has since been fixed and measured on `main`; see [Benchmark Results](#benchmark-results). See also [CHANGELOG → 2.2.0 → Measurement status](CHANGELOG.md#220---2026-10-06).
 
 The roadmap that produced 2.0.0 is in [VISION.md](docs/architecture/VISION.md).
 
@@ -204,6 +223,40 @@ backends:
   - { id: 1, host: 10.0.0.11, port: 8000 }
   - { id: 2, host: 10.0.0.12, port: 8000 }
 ```
+
+### Exact cache tracking from vLLM (opt-in)
+
+Ranvier can follow vLLM's own cache events instead of estimating what each backend holds. **This
+needs the `:latest` image (or a build of `main`) until the next release:** the subscriber in 2.2.0
+cannot read vLLM's default event format. Start each vLLM with prefix caching and an event publisher:
+
+```bash
+python -m vllm.entrypoints.openai.api_server --enable-prefix-caching \
+  --kv-events-config '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://*:5657"}' ...
+```
+
+Then, in the config above, replace `assets` and `backends` and add `kv_events`. With Docker, mount the
+tokenizer file into the container as well:
+
+```yaml
+assets:
+  tokenizer_path: ./assets/tokenizer.json   # must be the served model's own file, not the bundled gpt2.json
+  chat_template_format: llama2              # must match the model: llama3 | chatml | mistral | llama2 | kimi
+
+kv_events:
+  enabled: true
+
+backends:
+  - { id: 1, host: 10.0.0.11, port: 8000, kv_events_port: 5557, kv_events_replay_port: 5657 }
+  - { id: 2, host: 10.0.0.12, port: 8000, kv_events_port: 5557, kv_events_replay_port: 5657 }
+```
+
+Ranvier asks each backend's `/tokenize` whether the two agree and ignores the events of any backend
+that does not; `GET /admin/backends/metrics` shows the verdict as `kv_alignment`. Only `llama2`
+(CodeLlama-13B) has been measured on GPUs. Details:
+[Verified residency](docs/internals/cache-residency-routing.md#verified-residency-native-kv-events).
+
+### Request flow
 
 ```mermaid
 graph TD
