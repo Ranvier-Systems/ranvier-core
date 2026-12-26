@@ -31,9 +31,10 @@ Two rules keep the tests independent of request placement and of each other:
   both registered, the router sends new prompts away from a backend that has
   requests hanging on it.
 
-A streaming reply carries ``HTTP 200`` even when no backend answers: Ranvier
-sends the status before it connects, and reports the failure in the body. The
-helpers below therefore judge success by the reply text.
+Once Ranvier has picked a backend, a streaming reply carries ``HTTP 200`` even
+if that backend never answers: the status goes out before it connects, and the
+failure is reported in the body. The helpers below therefore judge success by
+the reply text. With no backend to pick, the status is 503.
 
 Coverage map:
 
@@ -43,6 +44,7 @@ Coverage map:
     Circuit breaker state transitions     | test_03, test_04, test_05
     Connection pool resilience            | test_06, test_07, test_08
     Rate limiting behaviour               | test_09, test_10
+    No usable backend (§31)               | test_05, test_11
 
 Relies on circuit-breaker defaults from ``src/config_infra.hpp``
 (failure_threshold=5, success_threshold=2, recovery_timeout=30s) and health
@@ -132,6 +134,22 @@ def served_by(api_url: str, prompt: str, timeout: int = 10) -> Optional[int]:
     """
     _, body, _ = send_chat_request(api_url, prompt, timeout=timeout)
     return extract_backend_id(body)
+
+
+def post_chat(api_url: str, prompt: str, timeout: int = 10) -> requests.Response:
+    """Send one streaming chat request and return the raw reply.
+
+    ``send_chat_request`` drops the text of an error; this keeps it.
+    """
+    return requests.post(
+        f"{api_url}/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+        },
+        timeout=timeout,
+    )
 
 
 def routable_prompt(label: str) -> str:
@@ -338,6 +356,13 @@ class HealthCircuitBreakerTest(ClusterTestCase):
                 return True
             time.sleep(1)
         return False
+
+    def _assert_unavailable(self, resp: requests.Response, error: str) -> None:
+        """Check for a 503 that names the error and says when to retry."""
+        print(f"  HTTP {resp.status_code}: {resp.text.strip()}")
+        self.assertIn(error, resp.text)
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("Retry-After", resp.headers)
 
     def tearDown(self) -> None:
         # Always reset every backend to mode=none between tests so a leaked
@@ -622,7 +647,8 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         ``fallback_attempts`` only fires when the router picks a backend whose
         circuit is already OPEN. So the test first opens backend1's circuit
         while backend1 is the only choice (Phase 1), then adds backend2 and
-        repeats prompts whose learned route is backend1 (Phase 2).
+        repeats prompts whose learned route is backend1 (Phase 2). In between,
+        with every circuit open, a request should get a 503.
         """
         print("\nTest: Fallback to healthy backend")
 
@@ -653,6 +679,10 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         self.assertGreaterEqual(
             timeout_delta, failure_threshold,
             "Too few timeouts to open backend1's circuit",
+        )
+
+        self._assert_unavailable(
+            post_chat(node1_api, prompts[0]), "All backends unavailable",
         )
 
         # Phase 2 has to finish inside the 30 s recovery_timeout, while the
@@ -826,16 +856,7 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         budget_s = 45
         print(f"  Sending a request to hung backend1 ({budget_s}s budget)...")
         started = time.monotonic()
-        # Posted directly: send_chat_request drops the error text.
-        resp = requests.post(
-            f"{node1_api}/v1/chat/completions",
-            json={
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "slow-backend"}],
-                "stream": True,
-            },
-            timeout=budget_s,
-        )
+        resp = post_chat(node1_api, "slow-backend", timeout=budget_s)
         elapsed = time.monotonic() - started
         timeout_delta = (
             sum_metric_by_substring(node1_metrics, "http_requests_timeout")
@@ -892,6 +913,21 @@ class HealthCircuitBreakerTest(ClusterTestCase):
             "test_negative_paths.py::test_04; dedicated rate-limit suite "
             "deferred until hot-reload API available"
         )
+
+    # =========================================================================
+    # No usable backend (§31)
+    # =========================================================================
+
+    def test_11_no_backends_returns_503(self):
+        """With no backend registered, a request should get a 503, not a 200
+        that carries an error."""
+        print("\nTest: 503 when no backend is registered")
+
+        self._use_only_backends()
+        self._assert_unavailable(
+            post_chat(NODES["node1"]["api"], "no-backends"), "No backends registered",
+        )
+        print("  PASSED: no backend is reported as 503")
 
 
 # =============================================================================

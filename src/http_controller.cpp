@@ -1345,6 +1345,7 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
         log_proxy.warn("[{}] Tokenizer not loaded", request_id);
         metrics().record_failure();
         // active_request_guard destructor will decrement counter
+        rep->set_status(seastar::http::reply::status_type::internal_server_error);
         rep->add_header("X-Request-ID", request_id);
         rep->write_body("json", "{\"error\": \"Tokenizer not loaded\"}");
         co_return std::move(rep);
@@ -1960,7 +1961,9 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
                 request_span.set_error(route_result.error_message);
             }
             metrics().record_failure();
+            rep->set_status(seastar::http::reply::status_type::service_unavailable);
             rep->add_header("X-Request-ID", request_id);
+            rep->add_header("Retry-After", std::to_string(_config.backpressure.retry_after_seconds));
             rep->write_body("json", "{\"error\": \"" + escape_json_string(route_result.error_message) + "!\"}");
             co_return std::move(rep);
         }
@@ -2063,7 +2066,9 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
             }
             metrics().record_failure();
             // backend_guard + active_request_guard destructors handle cleanup
+            rep->set_status(seastar::http::reply::status_type::service_unavailable);
             rep->add_header("X-Request-ID", request_id);
+            rep->add_header("Retry-After", std::to_string(_config.backpressure.retry_after_seconds));
             rep->write_body("json", "{\"error\": \"All backends unavailable (circuit breaker open)\"}");
             co_return std::move(rep);
         }
@@ -2078,7 +2083,9 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
         }
         metrics().record_failure();
         // backend_guard + active_request_guard destructors handle cleanup
+        rep->set_status(seastar::http::reply::status_type::service_unavailable);
         rep->add_header("X-Request-ID", request_id);
+        rep->add_header("Retry-After", std::to_string(_config.backpressure.retry_after_seconds));
         rep->write_body("json", "{\"error\": \"Backend IP not found\"}");
         co_return std::move(rep);
     }

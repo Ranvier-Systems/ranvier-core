@@ -6,7 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- **Requests that no backend can serve now fail with an HTTP error instead of 200.** The error body
+  is unchanged, but the status now matches `docs/openapi.yaml`:
+  - `No backends registered`, `All backends unavailable (circuit breaker open)` and
+    `Backend IP not found`: 503, with a `Retry-After` header (`backpressure.retry_after_seconds`,
+    default 1)
+  - `Tokenizer not loaded`: 500
+
+  Clients and load balancers that retry on 5xx will now retry these. A client that looked for an
+  `error` key in a 200 response should check the status too. A backend that fails after the request
+  was sent to it is still reported in the body of a 200 response. BACKLOG §31.
 
 ## [2.3.1] - 2026-12-26
 
