@@ -987,7 +987,8 @@ future<> HttpController::stream_backend_response(
         // but adds per-request timer complexity for a marginal gain. The simpler
         // per-read flush is correct and safe. Do NOT skip intermediate flushes —
         // small SSE events (10-50 bytes) never fill the 8KB output buffer, causing
-        // multi-second delivery stalls (see #280 revert).
+        // multi-second delivery stalls (see #280 revert). Seastar drops this flush
+        // by itself; http_chunked_flush.cpp makes it reach the client.
         if (client_out != nullptr && !ctx->pending_body.empty()) {
             try {
                 co_await client_out->write(ctx->pending_body);

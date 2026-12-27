@@ -130,6 +130,7 @@ jobs:
               tests/integration/test_load_aware_routing.py \
               tests/integration/test_intelligence_layer.py \
               tests/integration/test_metrics.py \
+              tests/integration/test_streaming.py \
               tests/integration/test_persistence_recovery.py \
               tests/integration/test_health_circuit_breaker.py \
               tests/integration/test_attribution_cardinality.py \

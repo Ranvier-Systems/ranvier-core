@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Streamed tokens now reach the client as the backend sends them.** They used to wait until about
+  8 KB had built up or the reply ended, so a short reply arrived all at once. The first token of a
+  long reply was late by the time the backend took to generate those 8 KB. Seastar was dropping the
+  proxy's flushes. BACKLOG §31.
+  - Time-to-first-token figures measured through earlier versions include that wait.
+  - Each token is now its own network send, so expect more packets and system calls per reply.
+  - A client that disconnects is now noticed after about one token instead of 8 KB, which frees the
+    backend sooner.
 - **Failed requests now get an HTTP error status instead of 200.** The proxy used to answer 200 and
   put the error in the body. BACKLOG §31.
 
