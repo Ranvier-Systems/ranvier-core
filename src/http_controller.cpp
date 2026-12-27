@@ -16,6 +16,7 @@
 #include "stream_parser.hpp"
 
 #include <algorithm>
+#include <utility>
 #include <cctype>
 #include <sstream>
 #include <system_error>
@@ -40,27 +41,46 @@ namespace ranvier {
 // ConnectionErrorType, classify_connection_error, and connection_error_to_string
 // are defined in proxy_retry_policy.hpp (extracted for testability).
 
-// RAII guard for active request counter
-// Ensures decrement happens even if an exception is thrown during request setup
+// RAII owner of a proxied request's "active" counters. handle_proxy() holds it
+// until the reply's status is known, then hands it to the body writer, so every
+// exit path (and a reply the server drops unsent) decrements exactly once.
 class ActiveRequestGuard {
-    MetricsService& _metrics;
-    bool _released = false;
+    MetricsService* _metrics;
+    std::optional<uint8_t> _priority_tier;
+    bool _shard_load;
 public:
-    explicit ActiveRequestGuard(MetricsService& metrics) : _metrics(metrics) {
-        _metrics.increment_active_requests();
-    }
-    ~ActiveRequestGuard() {
-        if (!_released) {
-            _metrics.decrement_active_requests();
+    explicit ActiveRequestGuard(MetricsService& metrics)
+        : _metrics(&metrics), _shard_load(shard_load_metrics_initialized()) {
+        _metrics->increment_active_requests();
+        if (_shard_load) {
+            shard_load_metrics().increment_active();
         }
     }
-    // Non-copyable, non-movable (prevent accidental double-decrement)
+    ~ActiveRequestGuard() {
+        if (!_metrics) {
+            return;  // moved from
+        }
+        _metrics->decrement_active_requests();
+        if (_priority_tier) {
+            _metrics->decrement_priority_active(*_priority_tier);
+        }
+        if (_shard_load && shard_load_metrics_initialized()) {
+            shard_load_metrics().decrement_active();
+        }
+    }
+    ActiveRequestGuard(ActiveRequestGuard&& o) noexcept
+        : _metrics(std::exchange(o._metrics, nullptr))
+        , _priority_tier(o._priority_tier)
+        , _shard_load(o._shard_load) {}
     ActiveRequestGuard(const ActiveRequestGuard&) = delete;
     ActiveRequestGuard& operator=(const ActiveRequestGuard&) = delete;
-    ActiveRequestGuard(ActiveRequestGuard&&) = delete;
     ActiveRequestGuard& operator=(ActiveRequestGuard&&) = delete;
-    // Release ownership - caller takes responsibility for decrementing
-    void release() { _released = true; }
+
+    // Also count the request as active in its priority tier.
+    void set_priority_tier(uint8_t tier) {
+        _metrics->increment_priority_active(tier);
+        _priority_tier = tier;
+    }
 };
 
 // Helper: explicit seastar::httpd:: (Server) types
@@ -945,16 +965,59 @@ future<bool> HttpController::send_backend_request(ProxyContext* ctx, ConnectionB
     }
 }
 
-// Stream response from backend to client
+// Read the backend's response and pass its body to the client.
+// With a null client_out, stop at the first body bytes instead and leave them in
+// ctx->pending_body; the next call, given the client's stream, continues there.
 future<> HttpController::stream_backend_response(
     ProxyContext* ctx,
     ConnectionBundle* bundle,
     output_stream<char>* client_out) {
 
-    StreamParser parser;
     std::exception_ptr rethrow_exception;
 
     while (true) {
+        // Write to client with broken pipe handling.
+        // Flush after every write to ensure SSE events reach the client promptly.
+        // At typical LLM token rates (30-100 tok/s), tokens arrive as individual
+        // TCP segments, so this is effectively one flush per token. When the backend
+        // bursts, multiple events land in one TCP segment and StreamParser::push()
+        // concatenates them into a single pending_body — natural batching.
+        //
+        // A timer-based flush (e.g., every 10ms) could reduce steady-state syscalls
+        // but adds per-request timer complexity for a marginal gain. The simpler
+        // per-read flush is correct and safe. Do NOT skip intermediate flushes —
+        // small SSE events (10-50 bytes) never fill the 8KB output buffer, causing
+        // multi-second delivery stalls (see #280 revert).
+        if (client_out != nullptr && !ctx->pending_body.empty()) {
+            try {
+                co_await client_out->write(ctx->pending_body);
+                co_await client_out->flush();
+                ctx->bytes_written_to_client += ctx->pending_body.size();
+                ctx->pending_body = {};
+            } catch (...) {
+                auto err_type = classify_connection_error(std::current_exception());
+                if (err_type != ConnectionErrorType::NONE) {
+                    log_proxy.warn("[{}] Client write failed: {} - client disconnected",
+                                   ctx->request_id, connection_error_to_string(err_type));
+                    bundle->is_valid = false;
+                    ctx->client_disconnected = true;
+                    break;
+                }
+                // Non-connection error - save for rethrow after cleanup
+                rethrow_exception = std::current_exception();
+            }
+
+            if (rethrow_exception) {
+                ctx->stream_closed = true;
+                std::rethrow_exception(rethrow_exception);
+            }
+        }
+
+        if (ctx->response_done) {
+            log_proxy.debug("[{}] Stream complete", ctx->request_id);
+            break;
+        }
+
         // Check request timeout before each read
         if (lowres_clock::now() >= ctx->request_deadline) {
             log_proxy.warn("[{}] Request timeout after {}s",
@@ -1034,16 +1097,13 @@ future<> HttpController::stream_backend_response(
         log_proxy.debug("[{}] Received chunk #{} ({} bytes)",
                        ctx->request_id, ctx->chunks_received, chunk.size());
 
-        auto res = parser.push(std::move(chunk));
+        auto res = ctx->response_parser.push(std::move(chunk));
 
         // Check for parsing errors (malformed chunked encoding, size limits, etc.)
         if (res.has_error) {
             log_proxy.warn("[{}] Stream parsing error: {}", ctx->request_id, res.error_message);
             bundle->is_valid = false;
-            metrics().record_failure();
-            co_await write_client_error(client_out,
-                sstring("Backend response parsing error: ") + sstring(res.error_message),
-                ctx->client_expects_streaming);
+            ctx->response_error = "Backend response parsing error: " + res.error_message;
             break;
         }
 
@@ -1064,6 +1124,7 @@ future<> HttpController::stream_backend_response(
         // errors (429/500/etc.) are recorded accurately.
         if (res.backend_status_code != 0 && ctx->backend_status_code == 0) {
             ctx->backend_status_code = res.backend_status_code;
+            ctx->backend_content_type = res.content_type;
         }
 
         // Snoop the engine's authoritative token usage from the response (§20.2
@@ -1140,45 +1201,284 @@ future<> HttpController::stream_backend_response(
             }
         }
 
-        // Write to client with broken pipe handling.
-        // Flush after every write to ensure SSE events reach the client promptly.
-        // At typical LLM token rates (30-100 tok/s), tokens arrive as individual
-        // TCP segments, so this is effectively one flush per token. When the backend
-        // bursts, multiple events land in one TCP segment and StreamParser::push()
-        // concatenates them into a single res.data — natural batching.
-        //
-        // A timer-based flush (e.g., every 10ms) could reduce steady-state syscalls
-        // but adds per-request timer complexity for a marginal gain. The simpler
-        // per-read flush is correct and safe. Do NOT skip intermediate flushes —
-        // small SSE events (10-50 bytes) never fill the 8KB output buffer, causing
-        // multi-second delivery stalls (see #280 revert).
-        if (!res.data.empty()) {
-            try {
-                co_await client_out->write(res.data);
-                co_await client_out->flush();
-                ctx->bytes_written_to_client += res.data.size();
-            } catch (...) {
-                auto err_type = classify_connection_error(std::current_exception());
-                if (err_type != ConnectionErrorType::NONE) {
-                    log_proxy.warn("[{}] Client write failed: {} - client disconnected",
-                                   ctx->request_id, connection_error_to_string(err_type));
-                    bundle->is_valid = false;
-                    ctx->client_disconnected = true;
-                    break;
-                }
-                // Non-connection error - save for rethrow after cleanup
-                rethrow_exception = std::current_exception();
-            }
+        ctx->pending_body = std::move(res.data);
+        ctx->response_done = res.done;
+        if (client_out == nullptr && (!ctx->pending_body.empty() || ctx->response_done)) {
+            break;  // the caller can now choose the client's status
+        }
+    }
+}
 
-            if (rethrow_exception) {
-                ctx->stream_closed = true;
-                std::rethrow_exception(rethrow_exception);
-            }
+// Read until the backend's first body bytes arrive or the attempt has failed.
+// Nothing has been sent to the client yet, so an empty response from a stale
+// pooled connection can still be retried on a fresh one.
+future<> HttpController::await_backend_response(ProxyContext* ctx, ConnectionBundle* bundle) {
+    co_await stream_backend_response(ctx, bundle, nullptr);
+
+    // No error flags and no body: a stale/dead pooled connection, unless the
+    // backend finished a response that is really empty.
+    auto decision = should_retry_stale_connection(
+        ctx->timed_out, ctx->connection_error, ctx->client_disconnected,
+        ctx->connection_failed, ctx->pending_body.size(),
+        ctx->stale_retry_attempt, _config.max_stale_retries);
+
+    if (decision.should_retry && !ctx->response_done) {
+        ctx->stale_retry_attempt++;
+        metrics().record_stale_connection_retry();
+
+        log_proxy.warn("[{}] Empty backend response detected (0 bytes, {} chunks) "
+                       "- retrying on fresh connection (attempt {}/{})",
+                       ctx->request_id, ctx->chunks_received,
+                       ctx->stale_retry_attempt, _config.max_stale_retries);
+
+        // Close the stale connection (do not return to pool)
+        bundle->is_valid = false;
+        try {
+            co_await bundle->close();
+        } catch (...) {
+            log_proxy.trace("[{}] Error closing stale backend connection", ctx->request_id);
         }
 
-        if (res.done) {
-            log_proxy.debug("[{}] Stream complete", ctx->request_id);
-            break;
+        _circuit_breaker.record_failure(ctx->current_backend);
+
+        // Get a fresh connection (bypass pool cache)
+        auto retry_connect_deadline = lowres_clock::now() + ctx->connect_timeout;
+        try {
+            auto retry_future = with_timeout(retry_connect_deadline,
+                _pool.get_fresh(ctx->current_addr, ctx->request_id));
+            *bundle = co_await std::move(retry_future);
+        } catch (...) {
+            log_proxy.warn("[{}] Fresh connection failed for stale retry: {}",
+                           ctx->request_id, std::current_exception());
+            ctx->connection_failed = true;
+            co_return;
+        }
+
+        // Forget the first attempt
+        ctx->response_latency_recorded = false;
+        ctx->chunks_received = 0;
+        ctx->backend_status_code = 0;  // re-parsed from the retry response
+        ctx->backend_content_type.clear();
+        ctx->response_error.clear();
+        ctx->response_parser.reset();
+        ctx->connect_start = std::chrono::steady_clock::now();
+
+        if (!co_await send_backend_request(ctx, bundle)) {
+            if (!ctx->timed_out) {
+                ctx->connection_error = true;
+            }
+            co_return;
+        }
+        co_await stream_backend_response(ctx, bundle, nullptr);
+    }
+
+    // The backend closed the connection without sending a body. An error status
+    // still says what happened; anything else is a lost response, not a success.
+    const bool failed = classify_proxy_failure(
+        ctx->timed_out, ctx->connection_error, ctx->connection_failed,
+        !ctx->response_error.empty()).has_value();
+    if (!failed && !ctx->response_done && ctx->pending_body.empty() &&
+        ctx->backend_status_code < 400) {
+        log_proxy.warn("[{}] Backend closed the connection without a response body",
+                       ctx->request_id);
+        _circuit_breaker.record_failure(ctx->current_backend);
+        ctx->connection_error = true;
+    }
+}
+
+// Log, count and attribute a request whose outcome is known.
+void HttpController::record_proxy_outcome(ProxyContext* ctx) {
+    const auto failure = classify_proxy_failure(
+        ctx->timed_out, ctx->connection_error, ctx->connection_failed,
+        !ctx->response_error.empty());
+
+    if (ctx->client_disconnected) {
+        log_proxy.info("[{}] Client disconnected mid-stream", ctx->request_id);
+        // Client-disconnect is not a success or a timeout; attribute as a
+        // failure for the per-key counter so it shows up in usage reports.
+        metrics().record_api_key_failure(ctx->api_key_label);
+    } else if (ctx->timed_out) {
+        log_proxy.warn("[{}] Request timed out", ctx->request_id);
+        _circuit_breaker.record_failure(ctx->current_backend);
+        metrics().record_timeout();
+        metrics().record_api_key_timeout(ctx->api_key_label);
+    } else if (ctx->connection_error) {
+        log_proxy.warn("[{}] Backend connection error occurred", ctx->request_id);
+        metrics().record_connection_error();
+        metrics().record_api_key_failure(ctx->api_key_label);
+    } else if (failure) {
+        log_proxy.warn("[{}] {}", ctx->request_id, failure->message);
+        metrics().record_failure();
+        metrics().record_api_key_failure(ctx->api_key_label);
+    } else {
+        log_proxy.info("[{}] Request completed successfully", ctx->request_id);
+        metrics().record_success();
+        metrics().record_api_key_success(ctx->api_key_label);
+    }
+
+    auto backend_end = std::chrono::steady_clock::now();
+    record_proxy_completion_metrics(*ctx, backend_end);
+
+    // Bucket labels come from the SELECTED backend's operator-set side-map
+    // (not the client request body — see telemetry_schema.hpp).
+    if (_telemetry_service != nullptr) {
+        auto labels = _router.telemetry_labels(ctx->current_backend);
+        TelemetryBucketKey bucket;
+        bucket.model_family   = labels.model_family.empty()
+            ? std::string("unspecified") : labels.model_family;
+        bucket.backend_type   = labels.backend_type;   // engine class — free, same lookup
+        bucket.hardware_label = labels.hardware_label;
+        bucket.workload       = workload_pattern_from_intent(ctx->intent);
+
+        TelemetryOutcome outcome;
+        outcome.cache_hit             = ctx->telemetry_cache_hit;
+        outcome.was_load_redirect     = ctx->telemetry_was_load_redirect;
+        outcome.was_cost_redirect     = ctx->telemetry_was_cost_redirect;
+        outcome.was_fast_lane         = ctx->telemetry_was_fast_lane;
+        outcome.matched_prefix_depth  = ctx->telemetry_matched_prefix_depth;
+        outcome.ttft_seconds          = ctx->telemetry_first_byte_latency_seconds;
+        outcome.total_latency_seconds = MetricsService::to_seconds(backend_end - ctx->request_start);
+        if (ctx->client_disconnected || !ctx->response_error.empty()) {
+            outcome.kind = TelemetryOutcome::Kind::FAILURE;
+        } else if (ctx->timed_out) {
+            outcome.kind = TelemetryOutcome::Kind::TIMEOUT;
+        } else if (ctx->connection_error || ctx->connection_failed) {
+            outcome.kind = TelemetryOutcome::Kind::CONNECTION_ERROR;
+        } else {
+            outcome.kind = TelemetryOutcome::Kind::SUCCESS;
+        }
+        _telemetry_service->record_outcome(bucket, outcome);
+    }
+
+    // Terminal per-request attribution + usage. Two independent opt-in
+    // consumers fed from one set of computed outcome values:
+    //   1. request_attribution SQLite row (Memo §7.4), via _persistence.
+    //   2. usage-ledger sink (BACKLOG §20.2 P1.5), via _usage_sink — a
+    //      per-shard external metering/billing seam, default Noop.
+    // Single attribution per request regardless of which outcome branch
+    // above fired. Skipped entirely when neither consumer is active (one
+    // null check), preserving the stock-build hot path.
+    if (_persistence != nullptr || _usage_sink) {
+        const int64_t timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const int32_t latency_ms = static_cast<int32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                backend_end - ctx->request_start).count());
+        // Backend may not have been chosen on early failures.
+        std::optional<BackendId> backend_id;
+        if (ctx->current_backend != 0) {
+            backend_id = ctx->current_backend;
+        }
+        // Status code: prefer the backend's real HTTP status (parsed from
+        // the upstream status line) so backend errors (429/500/etc.) are
+        // recorded accurately. Proxy-level failures that happen before any
+        // backend response (timeout, connection failure, mid-stream client
+        // disconnect) never see a backend status, so fall back to the code the
+        // client is sent for them (classify_proxy_failure). Client disconnect
+        // is checked first because it can occur after a successful backend
+        // response began streaming, and operators want to distinguish it.
+        int32_t status_code;
+        if (ctx->client_disconnected) {
+            status_code = 499;  // Nginx convention
+        } else if (failure) {
+            status_code = failure->http_status;
+        } else {
+            status_code = client_status_for_backend(ctx->backend_status_code);
+        }
+        // Prefer the engine's authoritative usage (snooped from the response
+        // `usage` object during streaming) over the pre-flight estimates;
+        // recompute cost from actual tokens with the same model as
+        // estimate_request_cost(). tokens_estimated records which figures
+        // these are so a billing consumer can tell actual from estimated.
+        // Streaming responses without stream_options.include_usage carry no
+        // usage, so we fall back to estimates. (§20.2 P1.5/P1.6 follow-up.)
+        int64_t input_tokens;
+        int64_t output_tokens;
+        double  cost_units;
+        bool    tokens_estimated;
+        if (ctx->actual_usage_present) {
+            input_tokens  = ctx->actual_input_tokens;
+            output_tokens = ctx->actual_output_tokens;
+            cost_units    = static_cast<double>(input_tokens)
+                + static_cast<double>(output_tokens) * _config.cost_estimation_output_multiplier;
+            tokens_estimated = false;
+        } else {
+            input_tokens  = static_cast<int64_t>(ctx->estimated_input_tokens);
+            output_tokens = static_cast<int64_t>(ctx->estimated_output_tokens);
+            cost_units    = ctx->estimated_cost_units;
+            tokens_estimated = true;
+        }
+
+        // Silently dropped when attribution_persistence_enabled is false.
+        if (_persistence != nullptr) {
+            LogRequestOp op;
+            op.request_id    = ctx->request_id;
+            op.api_key_id    = ctx->api_key_id;
+            op.timestamp_ms  = timestamp_ms;
+            op.endpoint      = ctx->endpoint;
+            op.backend_id    = backend_id;
+            op.status_code   = status_code;
+            op.latency_ms    = latency_ms;
+            op.input_tokens  = input_tokens;
+            op.output_tokens = output_tokens;
+            op.cost_units    = cost_units;
+            op.tokens_estimated = tokens_estimated;
+            _persistence->queue_log_request(std::move(op));
+        }
+
+        // Usage-ledger sink: one event per completed request, on this shard.
+        if (_usage_sink) {
+            UsageEvent ev;
+            ev.api_key_id    = ctx->api_key_id;
+            ev.request_id    = ctx->request_id;
+            ev.endpoint      = ctx->endpoint;
+            ev.model         = ctx->model;
+            ev.backend_id    = backend_id;
+            ev.timestamp_ms  = timestamp_ms;
+            ev.status_code   = status_code;
+            ev.latency_ms    = latency_ms;
+            ev.input_tokens  = input_tokens;
+            ev.output_tokens = output_tokens;
+            ev.cost_units    = cost_units;
+            ev.tokens_estimated = tokens_estimated;
+            // Intent was classified pre-routing (ctx->intent); reuse it — no
+            // hot-path re-computation. UNSPECIFIED when classification was
+            // disabled so the ledger never reports the default CHAT as a real
+            // classification. Wire ordinals pinned in usage_ledger_schema.hpp.
+            ev.intent_class = _config.intent_classification_enabled
+                                  ? to_usage_intent_class(ctx->intent)
+                                  : UsageIntentClass::UNSPECIFIED;
+            // Contract: record() must not throw. Guard defensively and log
+            // at warn (Rule #9) so a misbehaving sink can never corrupt
+            // request completion.
+            try {
+                _usage_sink->record(std::move(ev));
+            } catch (const std::exception& e) {
+                log_proxy.warn("[{}] usage-ledger sink record() threw: {}",
+                               ctx->request_id, e.what());
+            } catch (...) {
+                log_proxy.warn("[{}] usage-ledger sink record() threw: unknown error",
+                               ctx->request_id);
+            }
+        }
+    }
+}
+
+// Return the backend connection to the pool, or close it if it can't be reused.
+future<> HttpController::release_backend_connection(ProxyContext* ctx, ConnectionBundle* bundle) {
+    // Return connection to pool or close it
+    if (ctx->connection_failed || ctx->connection_error || ctx->timed_out || !bundle->is_valid) {
+        bundle->is_valid = false;
+        try {
+            co_await bundle->close();
+        } catch (...) {
+            log_proxy.trace("[{}] Error closing backend connection", ctx->request_id);
+        }
+    } else {
+        try {
+            _pool.put(std::move(*bundle), ctx->request_id);
+        } catch (...) {
+            log_proxy.trace("[{}] Error returning connection to pool", ctx->request_id);
         }
     }
 }
@@ -1293,20 +1593,13 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
     // Memo §6.1 — this is the ranvier_http_requests_total{api_key=...} signal.
     metrics().record_api_key_request_received(api_key_attr.label);
 
-    // Track shard load metrics for P2C load balancing
-    // Use a flag to track if we need to decrement on exit (for streaming lambda handoff)
-    bool shard_metrics_active = shard_load_metrics_initialized();
-    if (shard_metrics_active) {
-        shard_load_metrics().increment_active();
-    }
-
     // NOTE: P2C shard selection is computed but cross-shard dispatch is not yet
     // implemented (requires foreign_ptr plumbing per Hard Rule #14). Requests are
     // always processed on the local shard. Track local dispatch for future metrics.
     ++_requests_local_dispatch;
 
-    // RAII guard ensures active request counter is decremented even if exception thrown
-    // Guard is released before entering the lambda, which takes over responsibility
+    // Counts this request as active (including the shard load used for P2C)
+    // until it is destroyed, on whichever path that happens.
     ActiveRequestGuard active_request_guard(metrics());
 
     // Request body size limit check — before any body processing to prevent memory exhaustion (§4.4)
@@ -2169,9 +2462,6 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
         }
     }
 
-    // Release the guard - lambda takes over responsibility for decrementing counter
-    active_request_guard.release();
-
     // Cost estimation already computed before routing (see cost variable above).
 
     // Priority tier extraction: classify request before routing
@@ -2218,7 +2508,7 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
         // Per-priority metrics: count and track active
         auto tier = static_cast<uint8_t>(priority);
         metrics().record_priority_request(tier);
-        metrics().increment_priority_active(tier);
+        active_request_guard.set_priority_tier(tier);
     }
 
     // Intent classification: classify request before routing
@@ -2260,7 +2550,6 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
     ctx->request_timeout = request_timeout;
     ctx->retry_config = retry_config;
     ctx->fallback_enabled = fallback_enabled;
-    ctx->shard_metrics_active = shard_metrics_active;
     ctx->request_deadline = lowres_clock::now() + request_timeout;
     ctx->estimated_input_tokens = cost.input_tokens;
     ctx->estimated_output_tokens = cost.output_tokens;
@@ -2318,63 +2607,111 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
         rep->add_header("X-Request-ID", request_id);
         rep->add_header("Retry-After", std::to_string(_config.backpressure.retry_after_seconds));
         rep->write_body("json", "{\"error\": \"" + slot.rejection_reason + "\"}");
-        if (_config.priority_tier_enabled) {
-            metrics().decrement_priority_active(static_cast<uint8_t>(priority));
-        }
         co_return std::move(rep);
     }
 
-    // Move gate_holder, semaphore_units, backend_guard, and cost_guard into the lambda to keep them alive during streaming.
-    // This ensures the gate stays held, the semaphore slot is occupied, the backend load tracking
-    // is properly maintained, and cost budget is released when streaming completes (any exit path).
-    // BackendRequestGuard destructor decrements active_requests; CostBudgetGuard destructor releases cost budget.
-    // Use SSE content type for streaming requests, JSON for non-streaming (e.g. Ollama non-stream)
-    auto response_content_type = ctx->client_expects_streaming ? "text/event-stream" : "json";
-    rep->write_body(response_content_type, [this, ctx = std::move(ctx), gate_holder = std::move(gate_holder), semaphore_units = std::move(slot.units.value()), backend_guard = std::move(backend_guard), cost_guard = std::move(cost_guard)](output_stream<char> client_out) mutable -> future<> {
+    // The status line goes out ahead of the body and can't be taken back, so
+    // hold the reply until the backend's first body bytes arrive or the attempt
+    // has failed. Waiting for the backend's headers is not enough: vLLM sends its
+    // 200 before the first token. Clients lose no time, because the server
+    // buffers the status line until the first body write anyway.
+    {
+        // The request span covers routing only, not the wait for the backend.
+        auto ended_span = std::move(request_span);
+    }
+    req.reset();  // the body was copied to ctx->forwarded_body; body_view dies here
 
-        // Phase 1: Establish backend connection with retry and fallback
-        ConnectionBundle bundle = co_await establish_backend_connection(ctx.get());
+    auto fail = [&rep](int status, std::string_view message) {
+        rep->set_status(static_cast<seastar::http::reply::status_type>(status));
+        rep->write_body("json", "{\"error\": \"" + escape_json_string(std::string(message)) + "\"}");
+    };
 
-        if (ctx->connection_failed) {
-            log_proxy.error("[{}] Backend connection failed after retries", ctx->request_id);
-            metrics().record_failure();
-            metrics().decrement_active_requests();
-            metrics().decrement_priority_active(static_cast<uint8_t>(ctx->priority));
-            if (ctx->shard_metrics_active && shard_load_metrics_initialized()) {
-                shard_load_metrics().decrement_active();
-            }
-            co_await write_client_error(&client_out, "Backend connection failed after retries", ctx->client_expects_streaming);
-            co_await client_out.close();
-            co_return;
-        }
+    // Phase 1: Establish backend connection with retry and fallback.
+    // On the heap because the connection moves to the body writer below: a
+    // stream with a flush in progress must keep its address.
+    auto bundle = std::make_unique<ConnectionBundle>(
+        co_await establish_backend_connection(ctx.get()));
 
+    if (ctx->connection_failed) {
+        log_proxy.error("[{}] Backend connection failed after retries", request_id);
+        metrics().record_failure();
+        rep->add_header("Retry-After", std::to_string(_config.backpressure.retry_after_seconds));
+        fail(503, "Backend connection failed after retries");
+        co_return std::move(rep);
+    }
+
+    std::exception_ptr unexpected;
+    try {
         // Phase 2: Send HTTP request to backend
-        bool send_success = co_await send_backend_request(ctx.get(), &bundle);
-
-        if (!send_success) {
-            // Handle timeout or connection error during send
+        if (!co_await send_backend_request(ctx.get(), bundle.get())) {
             if (ctx->timed_out) {
                 metrics().record_timeout();
             } else {
                 metrics().record_failure();
             }
-            metrics().decrement_active_requests();
-            metrics().decrement_priority_active(static_cast<uint8_t>(ctx->priority));
-            if (ctx->shard_metrics_active && shard_load_metrics_initialized()) {
-                shard_load_metrics().decrement_active();
+            co_await bundle->close();
+            if (ctx->timed_out) {
+                fail(504, "Request timed out");
+            } else {
+                fail(502, "Backend connection lost during request");
             }
-            co_await bundle.close();
-            co_await write_client_error(&client_out,
-                ctx->timed_out ? "Request timed out" : "Backend connection lost during request",
-                ctx->client_expects_streaming);
-            co_await client_out.close();
-            co_return;
+            co_return std::move(rep);
         }
 
-        // Phase 3: Stream response from backend to client
+        // Phase 3: Wait for the first body bytes
+        co_await await_backend_response(ctx.get(), bundle.get());
+    } catch (...) {
+        unexpected = std::current_exception();  // co_await is not allowed in here
+    }
+
+    if (unexpected) {
+        log_proxy.error("[{}] Unexpected error waiting for backend {}: {}",
+                        request_id, ctx->current_backend, unexpected);
+        metrics().record_failure();
+        co_await bundle->close();
+        fail(500, "Internal error while waiting for the backend");
+        co_return std::move(rep);
+    }
+
+    auto failure = classify_proxy_failure(
+        ctx->timed_out, ctx->connection_error, ctx->connection_failed,
+        !ctx->response_error.empty());
+    const bool empty_response = !failure && ctx->pending_body.empty();
+    if (failure || empty_response) {
+        // Nothing to stream: the request ends here.
+        record_proxy_outcome(ctx.get());
+        co_await release_backend_connection(ctx.get(), bundle.get());
+        if (shard_load_metrics_initialized()) {
+            shard_load_metrics().record_request_completed();
+        }
+        if (failure) {
+            fail(failure->http_status,
+                 ctx->response_error.empty() ? failure->message : ctx->response_error);
+        } else {
+            rep->set_status(static_cast<seastar::http::reply::status_type>(
+                client_status_for_backend(ctx->backend_status_code)));
+        }
+        co_return std::move(rep);
+    }
+
+    // Phase 4: Pass on the backend's status, then stream its body.
+    // A success is SSE for streaming requests, JSON for non-streaming ones (e.g.
+    // Ollama non-stream). An error body is whatever the backend says it is.
+    const int client_status = client_status_for_backend(ctx->backend_status_code);
+    rep->set_status(static_cast<seastar::http::reply::status_type>(client_status));
+    std::string response_content_type = ctx->client_expects_streaming ? "text/event-stream" : "json";
+    if (client_status >= 300) {
+        response_content_type = ctx->backend_content_type.empty()
+            ? "json" : sanitize_header_value(ctx->backend_content_type);
+    }
+
+    // The guards move into the lambda so that the gate stays held, the semaphore
+    // slot stays occupied, and the load, cost and active counters stay up until
+    // the server destroys the finished (or dropped) reply.
+    rep->write_body(response_content_type, [this, ctx = std::move(ctx), bundle = std::move(bundle), gate_holder = std::move(gate_holder), semaphore_units = std::move(slot.units.value()), backend_guard = std::move(backend_guard), cost_guard = std::move(cost_guard), active_request_guard = std::move(active_request_guard)](output_stream<char> client_out) mutable -> future<> {
         std::exception_ptr streaming_exception;
         try {
-            co_await stream_backend_response(ctx.get(), &bundle, &client_out);
+            co_await stream_backend_response(ctx.get(), bundle.get(), &client_out);
         } catch (...) {
             // Capture exception - co_await not allowed in catch blocks.
             // Rule #9 note: This exception is rethrown after cleanup below, ensuring
@@ -2385,17 +2722,12 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
         // Handle streaming exception outside catch block (co_await constraint)
         if (streaming_exception) {
             metrics().record_failure();
-            metrics().decrement_active_requests();
-            metrics().decrement_priority_active(static_cast<uint8_t>(ctx->priority));
-            if (ctx->shard_metrics_active && shard_load_metrics_initialized()) {
-                shard_load_metrics().decrement_active();
-            }
             // Rule #9: Log cleanup failures at debug level (not warn) because:
             // 1. We're already in an error path - the real failure will be logged when rethrown
             // 2. Cleanup failures are expected when streams are already broken
             // 3. Warn-level would create noisy duplicate warnings for single failure events
             try {
-                co_await bundle.close();
+                co_await bundle->close();
             } catch (const std::exception& e) {
                 log_proxy.debug("[{}] Cleanup: backend connection close failed: {}",
                                ctx->request_id, e.what());
@@ -2415,299 +2747,22 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
             std::rethrow_exception(streaming_exception);
         }
 
-        // Phase 3.5: Stale connection retry
-        // Detect empty backend response: no error flags set, zero bytes written.
-        // This indicates a stale/dead pooled connection. Retry on a fresh connection.
-        {
-            auto decision = should_retry_stale_connection(
-                ctx->timed_out, ctx->connection_error, ctx->client_disconnected,
-                ctx->connection_failed, ctx->bytes_written_to_client,
-                ctx->stale_retry_attempt, _config.max_stale_retries);
-
-            if (decision.should_retry) {
-                ctx->stale_retry_attempt++;
-                metrics().record_stale_connection_retry();
-
-                log_proxy.warn("[{}] Empty backend response detected (0 bytes, {} chunks) "
-                               "- retrying on fresh connection (attempt {}/{})",
-                               ctx->request_id, ctx->chunks_received,
-                               ctx->stale_retry_attempt, _config.max_stale_retries);
-
-                // Close the stale connection (do not return to pool)
-                bundle.is_valid = false;
-                try {
-                    co_await bundle.close();
-                } catch (...) {
-                    log_proxy.trace("[{}] Error closing stale backend connection", ctx->request_id);
-                }
-
-                _circuit_breaker.record_failure(ctx->current_backend);
-
-                // Get a fresh connection (bypass pool cache)
-                bool retry_connected = false;
-                auto retry_connect_deadline = lowres_clock::now() + ctx->connect_timeout;
-                try {
-                    auto retry_future = with_timeout(retry_connect_deadline,
-                        _pool.get_fresh(ctx->current_addr, ctx->request_id));
-                    bundle = co_await std::move(retry_future);
-                    retry_connected = true;
-                } catch (...) {
-                    log_proxy.warn("[{}] Fresh connection failed for stale retry: {}",
-                                   ctx->request_id, std::current_exception());
-                    ctx->connection_failed = true;
-                }
-
-                if (retry_connected) {
-                    // Reset streaming state for retry
-                    ctx->response_latency_recorded = false;
-                    ctx->connection_error = false;
-                    ctx->timed_out = false;
-                    ctx->stream_closed = false;
-                    ctx->chunks_received = 0;
-                    ctx->backend_status_code = 0;  // re-parsed from the retry response
-                    ctx->connect_start = std::chrono::steady_clock::now();
-
-                    // Re-send the HTTP request on fresh connection
-                    bool retry_send_ok = co_await send_backend_request(ctx.get(), &bundle);
-
-                    if (retry_send_ok) {
-                        // Re-stream the response
-                        std::exception_ptr retry_exception;
-                        try {
-                            co_await stream_backend_response(ctx.get(), &bundle, &client_out);
-                        } catch (...) {
-                            retry_exception = std::current_exception();
-                        }
-
-                        if (retry_exception) {
-                            metrics().record_failure();
-                            metrics().decrement_active_requests();
-                            metrics().decrement_priority_active(static_cast<uint8_t>(ctx->priority));
-                            if (ctx->shard_metrics_active && shard_load_metrics_initialized()) {
-                                shard_load_metrics().decrement_active();
-                            }
-                            try { co_await bundle.close(); } catch (...) {
-                                log_proxy.debug("[{}] Bundle close failed during retry cleanup",
-                                               ctx->request_id);
-                            }
-                            try { co_await client_out.close(); } catch (...) {
-                                log_proxy.debug("[{}] Client output close failed during retry cleanup",
-                                               ctx->request_id);
-                            }
-                            std::rethrow_exception(retry_exception);
-                        }
-                        // Fall through to Phase 4 with updated ctx state
-                    } else {
-                        // Send failed on fresh connection
-                        if (!ctx->timed_out) {
-                            ctx->connection_error = true;
-                        }
-                        // Fall through to Phase 4 which handles the error flags
-                    }
-                }
+        // The status is already sent, so a failure from here on can only be
+        // reported inside the body.
+        if (!ctx->client_disconnected) {
+            auto failure = classify_proxy_failure(
+                ctx->timed_out, ctx->connection_error, ctx->connection_failed,
+                !ctx->response_error.empty());
+            if (failure) {
+                co_await write_client_error(&client_out,
+                    ctx->response_error.empty() ? std::string(failure->message) : ctx->response_error,
+                    ctx->client_expects_streaming);
             }
-        }
-
-        // Phase 4: Handle completion status and send appropriate client response
-        if (ctx->client_disconnected) {
-            log_proxy.info("[{}] Client disconnected mid-stream", ctx->request_id);
-            // Client-disconnect is not a success or a timeout; attribute as a
-            // failure for the per-key counter so it shows up in usage reports.
-            metrics().record_api_key_failure(ctx->api_key_label);
-        } else if (ctx->timed_out) {
-            log_proxy.warn("[{}] Request timed out", ctx->request_id);
-            _circuit_breaker.record_failure(ctx->current_backend);
-            metrics().record_timeout();
-            metrics().record_api_key_timeout(ctx->api_key_label);
-            co_await write_client_error(&client_out, "Request timed out", ctx->client_expects_streaming);
-        } else if (ctx->connection_error) {
-            log_proxy.warn("[{}] Backend connection error occurred", ctx->request_id);
-            metrics().record_connection_error();
-            metrics().record_api_key_failure(ctx->api_key_label);
-            co_await write_client_error(&client_out, "Backend connection lost", ctx->client_expects_streaming);
-        } else if (ctx->connection_failed) {
-            log_proxy.warn("[{}] Backend connection failed during stale retry", ctx->request_id);
-            metrics().record_failure();
-            metrics().record_api_key_failure(ctx->api_key_label);
-            co_await write_client_error(&client_out, "Backend connection failed", ctx->client_expects_streaming);
-        } else {
-            log_proxy.info("[{}] Request completed successfully", ctx->request_id);
-            metrics().record_success();
-            metrics().record_api_key_success(ctx->api_key_label);
         }
 
         // Phase 5: Record metrics and cleanup
-        auto backend_end = std::chrono::steady_clock::now();
-        record_proxy_completion_metrics(*ctx, backend_end);
-
-        // Bucket labels come from the SELECTED backend's operator-set side-map
-        // (not the client request body — see telemetry_schema.hpp).
-        if (_telemetry_service != nullptr) {
-            auto labels = _router.telemetry_labels(ctx->current_backend);
-            TelemetryBucketKey bucket;
-            bucket.model_family   = labels.model_family.empty()
-                ? std::string("unspecified") : labels.model_family;
-            bucket.backend_type   = labels.backend_type;   // engine class — free, same lookup
-            bucket.hardware_label = labels.hardware_label;
-            bucket.workload       = workload_pattern_from_intent(ctx->intent);
-
-            TelemetryOutcome outcome;
-            outcome.cache_hit             = ctx->telemetry_cache_hit;
-            outcome.was_load_redirect     = ctx->telemetry_was_load_redirect;
-            outcome.was_cost_redirect     = ctx->telemetry_was_cost_redirect;
-            outcome.was_fast_lane         = ctx->telemetry_was_fast_lane;
-            outcome.matched_prefix_depth  = ctx->telemetry_matched_prefix_depth;
-            outcome.ttft_seconds          = ctx->telemetry_first_byte_latency_seconds;
-            outcome.total_latency_seconds = MetricsService::to_seconds(backend_end - ctx->request_start);
-            if (ctx->client_disconnected) {
-                outcome.kind = TelemetryOutcome::Kind::FAILURE;
-            } else if (ctx->timed_out) {
-                outcome.kind = TelemetryOutcome::Kind::TIMEOUT;
-            } else if (ctx->connection_error || ctx->connection_failed) {
-                outcome.kind = TelemetryOutcome::Kind::CONNECTION_ERROR;
-            } else {
-                outcome.kind = TelemetryOutcome::Kind::SUCCESS;
-            }
-            _telemetry_service->record_outcome(bucket, outcome);
-        }
-
-        // Terminal per-request attribution + usage. Two independent opt-in
-        // consumers fed from one set of computed outcome values:
-        //   1. request_attribution SQLite row (Memo §7.4), via _persistence.
-        //   2. usage-ledger sink (BACKLOG §20.2 P1.5), via _usage_sink — a
-        //      per-shard external metering/billing seam, default Noop.
-        // Single attribution per request regardless of which outcome branch
-        // above fired. Skipped entirely when neither consumer is active (one
-        // null check), preserving the stock-build hot path.
-        if (_persistence != nullptr || _usage_sink) {
-            const int64_t timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
-            const int32_t latency_ms = static_cast<int32_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    backend_end - ctx->request_start).count());
-            // Backend may not have been chosen on early failures.
-            std::optional<BackendId> backend_id;
-            if (ctx->current_backend != 0) {
-                backend_id = ctx->current_backend;
-            }
-            // Status code: prefer the backend's real HTTP status (parsed from
-            // the upstream status line) so backend errors (429/500/etc.) are
-            // recorded accurately. Proxy-level failures that happen before any
-            // backend response (timeout, connection failure, mid-stream client
-            // disconnect) never see a backend status, so fall back to a
-            // synthesized proxy-outcome code. Client disconnect is checked
-            // first because it can occur after a successful backend response
-            // began streaming, and operators want to distinguish it.
-            int32_t status_code;
-            if (ctx->client_disconnected) {
-                status_code = 499;  // Nginx convention
-            } else if (ctx->timed_out) {
-                status_code = 504;
-            } else if (ctx->connection_error || ctx->connection_failed) {
-                status_code = 502;
-            } else if (ctx->backend_status_code != 0) {
-                status_code = ctx->backend_status_code;
-            } else {
-                // No backend status and no proxy-level failure flag — e.g. an
-                // empty response that didn't trip stale-retry. Default to 200
-                // (consistent with the success branch in phase 4).
-                status_code = 200;
-            }
-            // Prefer the engine's authoritative usage (snooped from the response
-            // `usage` object during streaming) over the pre-flight estimates;
-            // recompute cost from actual tokens with the same model as
-            // estimate_request_cost(). tokens_estimated records which figures
-            // these are so a billing consumer can tell actual from estimated.
-            // Streaming responses without stream_options.include_usage carry no
-            // usage, so we fall back to estimates. (§20.2 P1.5/P1.6 follow-up.)
-            int64_t input_tokens;
-            int64_t output_tokens;
-            double  cost_units;
-            bool    tokens_estimated;
-            if (ctx->actual_usage_present) {
-                input_tokens  = ctx->actual_input_tokens;
-                output_tokens = ctx->actual_output_tokens;
-                cost_units    = static_cast<double>(input_tokens)
-                    + static_cast<double>(output_tokens) * _config.cost_estimation_output_multiplier;
-                tokens_estimated = false;
-            } else {
-                input_tokens  = static_cast<int64_t>(ctx->estimated_input_tokens);
-                output_tokens = static_cast<int64_t>(ctx->estimated_output_tokens);
-                cost_units    = ctx->estimated_cost_units;
-                tokens_estimated = true;
-            }
-
-            // Silently dropped when attribution_persistence_enabled is false.
-            if (_persistence != nullptr) {
-                LogRequestOp op;
-                op.request_id    = ctx->request_id;
-                op.api_key_id    = ctx->api_key_id;
-                op.timestamp_ms  = timestamp_ms;
-                op.endpoint      = ctx->endpoint;
-                op.backend_id    = backend_id;
-                op.status_code   = status_code;
-                op.latency_ms    = latency_ms;
-                op.input_tokens  = input_tokens;
-                op.output_tokens = output_tokens;
-                op.cost_units    = cost_units;
-                op.tokens_estimated = tokens_estimated;
-                _persistence->queue_log_request(std::move(op));
-            }
-
-            // Usage-ledger sink: one event per completed request, on this shard.
-            if (_usage_sink) {
-                UsageEvent ev;
-                ev.api_key_id    = ctx->api_key_id;
-                ev.request_id    = ctx->request_id;
-                ev.endpoint      = ctx->endpoint;
-                ev.model         = ctx->model;
-                ev.backend_id    = backend_id;
-                ev.timestamp_ms  = timestamp_ms;
-                ev.status_code   = status_code;
-                ev.latency_ms    = latency_ms;
-                ev.input_tokens  = input_tokens;
-                ev.output_tokens = output_tokens;
-                ev.cost_units    = cost_units;
-                ev.tokens_estimated = tokens_estimated;
-                // Intent was classified pre-routing (ctx->intent); reuse it — no
-                // hot-path re-computation. UNSPECIFIED when classification was
-                // disabled so the ledger never reports the default CHAT as a real
-                // classification. Wire ordinals pinned in usage_ledger_schema.hpp.
-                ev.intent_class = _config.intent_classification_enabled
-                                      ? to_usage_intent_class(ctx->intent)
-                                      : UsageIntentClass::UNSPECIFIED;
-                // Contract: record() must not throw. Guard defensively and log
-                // at warn (Rule #9) so a misbehaving sink can never corrupt
-                // request completion.
-                try {
-                    _usage_sink->record(std::move(ev));
-                } catch (const std::exception& e) {
-                    log_proxy.warn("[{}] usage-ledger sink record() threw: {}",
-                                   ctx->request_id, e.what());
-                } catch (...) {
-                    log_proxy.warn("[{}] usage-ledger sink record() threw: unknown error",
-                                   ctx->request_id);
-                }
-            }
-        }
-
-        // Cost budget release is handled by CostBudgetGuard destructor (RAII).
-
-        // Return connection to pool or close it
-        if (ctx->connection_failed || ctx->connection_error || ctx->timed_out || !bundle.is_valid) {
-            bundle.is_valid = false;
-            try {
-                co_await bundle.close();
-            } catch (...) {
-                log_proxy.trace("[{}] Error closing backend connection", ctx->request_id);
-            }
-        } else {
-            try {
-                _pool.put(std::move(bundle), ctx->request_id);
-            } catch (...) {
-                log_proxy.trace("[{}] Error returning connection to pool", ctx->request_id);
-            }
-        }
+        record_proxy_outcome(ctx.get());
+        co_await release_backend_connection(ctx.get(), bundle.get());
 
         // Close client output stream
         if (!ctx->stream_closed) {
@@ -2718,11 +2773,7 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
             }
         }
 
-        // Decrement active request counters
-        metrics().decrement_active_requests();
-        metrics().decrement_priority_active(static_cast<uint8_t>(ctx->priority));
-        if (ctx->shard_metrics_active && shard_load_metrics_initialized()) {
-            shard_load_metrics().decrement_active();
+        if (shard_load_metrics_initialized()) {
             shard_load_metrics().record_request_completed();
         }
     });

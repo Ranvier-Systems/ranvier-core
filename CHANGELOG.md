@@ -8,16 +8,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **Requests that no backend can serve now fail with an HTTP error instead of 200.** The error body
-  is unchanged, but the status now matches `docs/openapi.yaml`:
-  - `No backends registered`, `All backends unavailable (circuit breaker open)` and
-    `Backend IP not found`: 503, with a `Retry-After` header (`backpressure.retry_after_seconds`,
-    default 1)
-  - `Tokenizer not loaded`: 500
+- **Failed requests now get an HTTP error status instead of 200.** The proxy used to answer 200 and
+  put the error in the body. BACKLOG §31.
 
-  Clients and load balancers that retry on 5xx will now retry these. A client that looked for an
-  `error` key in a 200 response should check the status too. A backend that fails after the request
-  was sent to it is still reported in the body of a 200 response. BACKLOG §31.
+  | Failure | Status |
+  |---|---|
+  | No backend registered, all circuits open, or backend address missing | 503 |
+  | Could not connect to a backend | 503 |
+  | Backend dropped the connection, or sent an empty or unreadable response | 502 |
+  | Backend sent nothing before the timeout | 504 |
+  | Backend replied with its own error, such as 400, 429 or 500 | the same status |
+  | Tokenizer not loaded | 500 |
+
+  The 503s carry a `Retry-After` header (`backpressure.retry_after_seconds`, default 1).
+
+  **What to check in your clients:**
+  - These errors are now a plain JSON body, `{"error": "..."}`, also for streaming requests. They
+    are no longer a `data:` event in the stream.
+  - Clients that retry on 5xx, as the OpenAI SDKs do by default, will now retry these. After a 502 or
+    504 the backend may still be working on the first attempt, so an overloaded backend can get extra
+    load.
+  - A backend that fails after its first tokens were sent is still reported in the body, because the
+    200 has already gone out.
+- **A backend response with `Content-Length: 0` no longer waits for the read timeout.** It used to be
+  treated as a body of unknown length.
+- **Active-request gauges no longer drift.** `ranvier_active_proxy_requests` stayed one too high after
+  each request rejected by the priority queue or an admission policy. With priority tiers off,
+  `ranvier_proxy_active_by_priority` was decremented without having been incremented.
 
 ## [2.3.1] - 2026-12-26
 

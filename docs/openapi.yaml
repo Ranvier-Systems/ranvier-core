@@ -135,7 +135,10 @@ paths:
                   stream: true
       responses:
         '200':
-          description: Streaming chat completion response
+          description: |
+            Streaming chat completion response. Sent once the backend's first
+            body bytes arrive. If the backend fails after that, the error is
+            reported in the body: `data: {"error": "..."}`.
           headers:
             X-Request-ID:
               description: Request correlation ID
@@ -195,6 +198,14 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
               example:
                 error: "Tokenizer not loaded"
+        '502':
+          description: The backend dropped the connection or sent an unreadable response. It may have processed the request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: "Backend connection lost"
         '503':
           description: Service unavailable (no backends, circuit breaker open, or server draining)
           headers:
@@ -225,13 +236,18 @@ paths:
                   value:
                     error: "Server is shutting down"
         '504':
-          description: Gateway timeout
+          description: The backend sent nothing before the timeout. It may still be processing the request.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
               example:
                 error: "Request timed out"
+        default:
+          description: |
+            Any other status the backend replied with (for example 400 for a
+            prompt that is too long, or 429), passed on with the backend's body
+            and Content-Type.
 
   /admin/backends:
     post:

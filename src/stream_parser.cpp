@@ -7,6 +7,7 @@
 #include "logging.hpp"
 #include "metrics_service.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstring>
 
@@ -198,6 +199,7 @@ ssize_t StreamParser::parse_headers(Result& res) {
     bool is_chunked = false;
     bool saw_connection_close = false;
     bool saw_connection_keepalive = false;
+    bool saw_content_length = false;
     _content_length = 0;
 
     // Case-insensitive prefix match (needle must be all lowercase)
@@ -233,6 +235,7 @@ ssize_t StreamParser::parse_headers(Result& res) {
         static constexpr std::string_view kTransferEncoding = "transfer-encoding:";
         static constexpr std::string_view kConnection = "connection:";
         static constexpr std::string_view kContentLength = "content-length:";
+        static constexpr std::string_view kContentType = "content-type:";
 
         if (icase_starts_with(line, kTransferEncoding)) {
             if (icase_contains(line.substr(kTransferEncoding.size()), "chunked")) {
@@ -261,6 +264,11 @@ ssize_t StreamParser::parse_headers(Result& res) {
                 res.error_message = "Invalid Content-Length header";
                 return -1;
             }
+            saw_content_length = true;
+        } else if (icase_starts_with(line, kContentType)) {
+            auto val = line.substr(kContentType.size());
+            val.remove_prefix(std::min(val.find_first_not_of(" \t"), val.size()));
+            res.content_type = std::string(val);
         }
 
         line_start = (line_end < headers.size()) ? line_end + 2 : headers.size();
@@ -284,6 +292,9 @@ ssize_t StreamParser::parse_headers(Result& res) {
             return -1;
         }
         _state = State::ContentBody;
+        // An explicit zero length is a complete response. Without this it looks
+        // like a body that ends at EOF, which a kept-alive connection never sends.
+        res.done = saw_content_length && _content_length == 0;
     }
 
     return static_cast<ssize_t>(header_end + 4);

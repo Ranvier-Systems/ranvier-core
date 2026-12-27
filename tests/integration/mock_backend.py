@@ -21,13 +21,14 @@ Test-only knobs (all default to off so the happy path is unchanged):
     - ``X-Mock-Latency-Ms: N`` request header: override for one request.
 
 * Failure-mode simulation
-    - ``POST /admin/failure-mode?mode=none|status_500|status_503|timeout|reset``
+    - ``POST /admin/failure-mode?mode=none|status_500|status_503|timeout|reset|no_reply``
       sets a sticky mode applied to subsequent chat completions.
     - ``X-Mock-Failure-Mode: <mode>`` request header overrides for one request.
     - ``reset`` flushes a partial SSE chunk then closes the TCP socket
       without a clean FIN so streaming-interruption tests can assert on
       truncation.
     - ``timeout`` blocks past a typical client timeout without writing.
+    - ``no_reply`` closes the connection without writing.
 
 * Request log
     - ``GET /debug/requests`` returns a JSON list of recently received
@@ -121,7 +122,7 @@ _gpu_cache_usage = _clamp_unit(
 )
 
 VALID_FAILURE_MODES = frozenset(
-    {"none", "status_500", "status_503", "timeout", "reset"}
+    {"none", "status_500", "status_503", "timeout", "reset", "no_reply"}
 )
 
 # Bounded ring buffer of recent chat-completion POSTs for /debug/requests.
@@ -663,6 +664,10 @@ class MockBackendHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(err)
             self.wfile.flush()
+            return
+
+        if failure_mode == "no_reply":
+            self._abort_connection()
             return
 
         if failure_mode == "timeout":

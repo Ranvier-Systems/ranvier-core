@@ -2477,11 +2477,30 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       and `Backend IP not found`, and 500 for `Tokenizer not loaded`.
       `test_health_circuit_breaker.py` tests 05 and 11 cover the first two in CI. The other two have
       no test.
-- [ ] **[MEDIUM] Failures after a backend is chosen are still HTTP 200.** `docs/openapi.yaml` promises
-      503 for `Backend connection failed after retries` and 504 for `Request timed out`. Both arrive
-      as an error in the body of a 200, because the reply starts before the proxy connects. Sending
-      the real status means holding the reply until the backend's first bytes arrive (or it fails),
-      which touches the streaming path. Do that, or correct the spec.
+- [ ] **[MEDIUM] Failures after a backend is chosen were sent as HTTP 200.** Fixed, including a
+      backend's own errors (a vLLM 400 or 500 also reached the client as a 200), which this item had
+      missed. `handle_proxy()` now holds the reply until the backend's first body bytes arrive or the
+      attempt fails: 503 if it could not connect, 502 for a lost or unreadable response, 504 for a
+      timeout, otherwise the backend's status. It waits for body bytes because vLLM sends its 200
+      headers before the first token. Failures later in the stream still arrive in the body.
+      **Gate:** green Integration and Unit runs built from the branch.
+- [ ] **[HIGH] Streamed tokens may be held back until about 8 KB have built up.** Found by reading;
+      not measured. `client_out->flush()` ends in Seastar's chunked sink
+      (`http_chunked_data_sink_impl`, pinned `837ecedb`, and still so on master), which does not pass
+      the flush on to the connection's 8 KB buffer. That buffer goes out when it fills or when the
+      reply ends. Two things fit: in #280, skipping later flushes made TTFT 3.3x worse although the
+      first write was still flushed; and in the 2026-10-05 13B run, large-prefix cache hits had a P50
+      TTFT of 762 ms, about the time needed to generate 8 KB of SSE events. If it is real, every TTFT
+      measured through Ranvier is too high. `test_streaming.py::test_05` can't catch it: it asks for
+      latency through a header that Ranvier does not forward. **Next:** time the first event through
+      Ranvier with `POST /admin/latency` set on the mock. If confirmed, the fix is a `flush()`
+      override in that sink (a patch to the Seastar build).
+- [ ] **[MEDIUM] Sending a request to a backend that has stopped reading has no timeout.** Found by
+      reading. `send_backend_request()` checks the deadline only before it writes, so a request larger
+      than the socket buffers can wait indefinitely and keep its concurrency slot. Also,
+      `ConnectionBundle::close()` does nothing once `is_valid` is false, so a timed-out connection is
+      destroyed without being closed. If its last flush is still pending, `~output_stream` asserts and
+      stops the process; that needs the socket buffer to fill within the last 8 KB of the request.
 
 ---
 

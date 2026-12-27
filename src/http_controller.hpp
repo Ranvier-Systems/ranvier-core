@@ -17,6 +17,7 @@
 #include "router_service.hpp"
 #include "shard_load_balancer.hpp"
 #include "shard_load_metrics.hpp"
+#include "stream_parser.hpp"
 #include "telemetry_service.hpp"
 #include "tokenizer_service.hpp"
 #include "usage_ledger_sink.hpp"
@@ -136,9 +137,16 @@ struct ProxyContext {
     // 0 if the request fails before any response (timeout, connection failure).
     // Used for per-API-key attribution (request_attribution.status_code).
     int backend_status_code = 0;
+    std::string backend_content_type;  // its Content-Type, used for error replies
+
+    // Backend response in progress. Kept here because it is read in two steps:
+    // up to the first body bytes while the client's reply is held, then the rest.
+    StreamParser response_parser;
+    seastar::sstring pending_body;   // parsed body bytes not yet written to the client
+    bool response_done = false;      // the backend's response is complete
+    std::string response_error;     // why the response could not be parsed; empty if it could
 
     // State flags
-    bool shard_metrics_active = false;
     bool timed_out = false;
     bool connection_failed = false;
     bool connection_error = false;
@@ -706,7 +714,6 @@ private:
     std::optional<BackendId> get_fallback_backend(BackendId failed_id);
 
     // Proxy request helper methods - break down handle_proxy into manageable pieces
-    // These are called from within the streaming lambda to handle different phases
 
     // Extract priority level from request headers, user-agent, and cost estimation.
     // Pure computation — no I/O, no futures.
@@ -733,12 +740,23 @@ private:
     // Returns true on success, false on failure (sets appropriate ctx flags)
     seastar::future<bool> send_backend_request(ProxyContext* ctx, ConnectionBundle* bundle);
 
-    // Stream response from backend to client
-    // Handles the read loop, parsing, route learning, and client writes
+    // Read the backend's response: read loop, parsing, route learning, and client
+    // writes. With a null client_out, stops at the first body bytes and leaves
+    // them in ctx->pending_body for the next call.
     seastar::future<> stream_backend_response(
         ProxyContext* ctx,
         ConnectionBundle* bundle,
         seastar::output_stream<char>* client_out);
+
+    // Wait for the backend's first body bytes, retrying a stale pooled connection
+    // once. Ends with the bytes in ctx->pending_body or a failure flag set.
+    seastar::future<> await_backend_response(ProxyContext* ctx, ConnectionBundle* bundle);
+
+    // Log, count and attribute a request whose outcome is known.
+    void record_proxy_outcome(ProxyContext* ctx);
+
+    // Return the backend connection to the pool, or close it if it can't be reused.
+    seastar::future<> release_backend_connection(ProxyContext* ctx, ConnectionBundle* bundle);
 
     // Write error message to client, handling disconnected clients gracefully.
     // When is_streaming is true (chunked/SSE), writes SSE-formatted error: data: {"error": "..."}\n\n

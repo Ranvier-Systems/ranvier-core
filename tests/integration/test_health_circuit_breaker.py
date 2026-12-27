@@ -31,10 +31,10 @@ Two rules keep the tests independent of request placement and of each other:
   both registered, the router sends new prompts away from a backend that has
   requests hanging on it.
 
-Once Ranvier has picked a backend, a streaming reply carries ``HTTP 200`` even
-if that backend never answers: the status goes out before it connects, and the
-failure is reported in the body. The helpers below therefore judge success by
-the reply text. With no backend to pick, the status is 503.
+Ranvier sends no status until the backend's first body bytes arrive, so a
+request that got no answer has an error status (tests 05, 08 and 11 to 13). A
+failure later in the stream can only be reported inside the body of a 200. The
+helpers below therefore judge success by the reply text.
 
 Coverage map:
 
@@ -44,7 +44,8 @@ Coverage map:
     Circuit breaker state transitions     | test_03, test_04, test_05
     Connection pool resilience            | test_06, test_07, test_08
     Rate limiting behaviour               | test_09, test_10
-    No usable backend (§31)               | test_05, test_11
+    No usable backend (§31)               | test_05, test_11, test_13
+    Backend fails after being picked (§31)| test_08, test_12, test_13
 
 Relies on circuit-breaker defaults from ``src/config_infra.hpp``
 (failure_threshold=5, success_threshold=2, recovery_timeout=30s) and health
@@ -113,8 +114,8 @@ def send_chat_request(
 ) -> Tuple[int, str, Dict[str, str]]:
     """Thin wrapper around the conftest helper — single message, 1 attempt.
 
-    Returns status -1 when no backend answered, including an ``HTTP 200``
-    whose body only carries Ranvier's error (see the module docstring).
+    Returns status -1 when there was no reply, or an ``HTTP 200`` with no
+    reply text in it.
     """
     status, body, headers = _conftest_send_chat_request(
         api_url,
@@ -191,7 +192,7 @@ def set_failure_mode(admin_url: str, mode: str) -> bool:
     """POST /admin/failure-mode?mode=<mode> on a mock backend.
 
     ``mode`` is one of ``none``, ``status_500``, ``status_503``, ``timeout``,
-    ``reset``. Returns True on HTTP 200.
+    ``reset``, ``no_reply``. Returns True on HTTP 200.
     """
     try:
         resp = requests.post(
@@ -870,12 +871,13 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         resp = post_chat(node1_api, "slow-backend", timeout=budget_s)
         elapsed = time.monotonic() - started
         timeout_delta = count_timeouts(node1_metrics) - initial_timeouts
-        print(f"  Reply after {elapsed:.1f}s: {resp.text.strip()}")
+        print(f"  HTTP {resp.status_code} after {elapsed:.1f}s: {resp.text.strip()}")
         print(f"  http_requests_timeout delta: {timeout_delta}")
         self.assertIn(
             "Request timed out", resp.text,
             "Ranvier should tell the client that the backend timed out",
         )
+        self.assertEqual(resp.status_code, 504)
         self.assertGreater(
             timeout_delta, 0, "Expected http_requests_timeout to increment",
         )
@@ -936,6 +938,53 @@ class HealthCircuitBreakerTest(ClusterTestCase):
             post_chat(NODES["node1"]["api"], "no-backends"), "No backends registered",
         )
         print("  PASSED: no backend is reported as 503")
+
+    # =========================================================================
+    # Backend fails after being picked (§31)
+    # =========================================================================
+
+    def test_12_backend_failure_sets_the_status(self):
+        """A backend's own error status should reach the client, and a backend
+        that hangs up without replying should be a 502. None of them is a 200."""
+        print("\nTest: Backend failures set the client's status")
+
+        for mode, status, text in (
+            ("status_500", 500, "mock backend forced 500"),
+            ("status_503", 503, "mock backend forced 503"),
+            ("no_reply", 502, "Backend connection lost"),
+        ):
+            with self.subTest(mode=mode):
+                self._use_only_backends(1)  # closes the circuit again
+                self.assertTrue(
+                    set_failure_mode(BACKEND_ADMIN_URLS["backend1"], mode),
+                    f"Failed to set backend1 to {mode} (old mock image?)",
+                )
+                resp = post_chat(NODES["node1"]["api"], f"failing-{mode}")
+                print(f"  {mode}: HTTP {resp.status_code}: {resp.text.strip()}")
+                self.assertEqual(resp.status_code, status)
+                self.assertIn(text, resp.json()["error"])
+                self.assertIn("application/json", resp.headers["Content-Type"])
+        print("  PASSED: backend failures are reported in the status")
+
+    def test_13_unreachable_backend_returns_503(self):
+        """A backend that refuses connections should cost the request a 503."""
+        print("\nTest: 503 when the backend refuses connections")
+
+        # The health check runs every 5 s. If it gets there first, the backend
+        # is already out of rotation and the error is a different one: go again.
+        for _ in range(3):
+            self._use_only_backends()
+            reg = requests.post(
+                f"{NODES['node1']['api']}/admin/backends",
+                params={"id": "1", "ip": BACKENDS[1]["ip"], "port": "8001"},
+                timeout=10,
+            )
+            self.assertEqual(reg.status_code, 200, reg.text)
+            resp = post_chat(NODES["node1"]["api"], "refused", timeout=30)
+            if "connection failed" in resp.text:
+                break
+        self._assert_unavailable(resp, "Backend connection failed after retries")
+        print("  PASSED: an unreachable backend is reported as 503")
 
 
 # =============================================================================

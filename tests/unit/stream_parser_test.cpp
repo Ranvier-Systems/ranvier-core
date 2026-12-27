@@ -113,6 +113,36 @@ TEST_F(StreamParserTest, Non200TwoHundredFamilyStatusCodes) {
     }
 }
 
+TEST_F(StreamParserTest, ZeroContentLengthIsACompleteResponse) {
+    // Otherwise the proxy waits for an EOF that a kept-alive connection never sends.
+    auto result = parser.push(make_buffer(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"));
+    EXPECT_TRUE(result.done);
+    EXPECT_FALSE(result.has_error);
+    EXPECT_TRUE(result.data.empty());
+}
+
+TEST_F(StreamParserTest, MissingContentLengthIsNotComplete) {
+    // Without a length the body ends at EOF, so the headers alone are not the end.
+    auto result = parser.push(make_buffer("HTTP/1.1 500 Internal Server Error\r\n\r\n"));
+    EXPECT_FALSE(result.done);
+}
+
+TEST_F(StreamParserTest, CapturesContentType) {
+    auto result = parser.push(make_buffer(
+        "HTTP/1.1 500 Internal Server Error\r\n"
+        "content-type:  text/plain; charset=utf-8\r\n"
+        "Content-Length: 5\r\n\r\noops!"));
+    EXPECT_EQ(result.content_type, "text/plain; charset=utf-8");
+    EXPECT_EQ(result.data, "oops!");
+}
+
+TEST_F(StreamParserTest, MissingOrEmptyContentTypeIsEmpty) {
+    StreamParser p;
+    EXPECT_EQ(p.push(make_buffer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")).content_type, "");
+    EXPECT_EQ(parser.push(make_buffer("HTTP/1.1 200 OK\r\nContent-Type:\r\nContent-Length: 0\r\n\r\n")).content_type, "");
+}
+
 TEST_F(StreamParserTest, StatusCodeNotConfusedByHeaderValue) {
     // A "200" appearing in a header value must not be mistaken for the status.
     std::string response =

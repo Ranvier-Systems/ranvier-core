@@ -38,7 +38,10 @@ Client POST /v1/chat/completions
   │
   ├─ 7. Send             HttpController::send_backend_request()
   │
-  ├─ 8. Stream           HttpController::stream_backend_response()
+  ├─ 8. Wait             HttpController::await_backend_response()
+  │     └─ Status         chosen here: the backend's own, or 502/503/504
+  │
+  ├─    Stream           HttpController::stream_backend_response()
   │     ├─ Snoop 2xx      CircuitBreaker::record_success()
   │     ├─ Learn route    RouterService::learn_route_global()
   │     └─ Persist        AsyncPersistenceManager::queue_save_route()
@@ -283,14 +286,43 @@ Connection errors trigger `CircuitBreaker::record_failure()` and set
 
 ---
 
-## Phase 8: Stream Response
+## Phase 8: Wait, Then Stream
+
+### Choosing the status
+
+An HTTP status goes out ahead of the body and can't be changed afterwards. So
+`handle_proxy()` does phases 6 and 7 itself, then holds the reply in
+**`HttpController::await_backend_response()`** until the backend's first **body**
+bytes arrive or the attempt has failed:
+
+- **Body bytes arrived:** the client gets the backend's own status. A 2xx is sent
+  as SSE (or JSON for `"stream": false`); any other status keeps the backend's
+  `Content-Type`. The body writer then streams the rest.
+- **The attempt failed:** the client gets a 502, 503 or 504 with a JSON body. See
+  [Error Response Summary](#error-response-summary).
+
+Waiting for the backend's headers would not be enough: vLLM sends its 200 before
+the first token, so a hung engine would still look like a success. Holding the
+reply adds no delay, because Seastar buffers the status line until the first body
+write.
+
+An empty response on a pooled connection is retried once on a fresh one here,
+before anything has been sent to the client.
+
+### Streaming
 
 **`HttpController::stream_backend_response()`** in `src/http_controller.cpp`
+runs both the wait (with no client stream, it stops at the first body bytes) and
+the stream. A failure after the first bytes can only be reported in the body, as
+`data: {"error": "..."}`.
 
 Main read loop:
 
 ```
 while true:
+    write pending data to client output stream and flush
+    if client disconnected (EPIPE) → break
+    if the backend's response is complete → break
     check request_deadline → timeout if exceeded
     read chunk from backend (with per-chunk 30s timeout)
     if EOF → break
@@ -304,9 +336,8 @@ while true:
             (fire-and-forget) router.learn_route_global(tokens, backend)
             (fire-and-forget) persistence.queue_save_route(tokens, backend)
 
-    write data to client output stream
-    flush on first write (TTFB) and on stream completion
-    if client disconnected (EPIPE) → break
+    keep the parsed body bytes as pending data
+    if waiting for the first body bytes and there are some → return
 ```
 
 ### Route learning
@@ -330,7 +361,8 @@ first chunk to detect 2xx success for circuit breaker feedback.
 
 ## Phase 9: Cleanup
 
-After streaming completes:
+After streaming completes, or when the wait in phase 8 fails
+(`record_proxy_outcome()`, then `release_backend_connection()`):
 
 1. **Metrics** — `record_proxy_completion_metrics()` records backend total
    latency and end-to-end request latency in histograms.
@@ -364,7 +396,8 @@ After streaming completes:
    - `BackendRequestGuard` — decrements per-backend active request counter
    - Semaphore units — frees concurrency slot
    - Gate holder — allows shutdown to proceed
-5. **Shard metrics** — decrement active request count for P2C load balancing
+   - `ActiveRequestGuard` — decrements the active request gauges, including the
+     shard load used for P2C load balancing
 
 ---
 
@@ -414,9 +447,15 @@ working — backends map on the attributes regardless.
 | No backends registered | 503 | `No backends registered` |
 | All circuits open | 503 | `All backends unavailable` |
 | Backend IP not found | 503 | `Backend IP not found` |
-| Connection failed | SSE error | `Backend connection failed after retries` |
-| Request timeout | SSE error | `Request timed out` |
-| Backend parse error | SSE error | `Backend response parsing error` |
+| Could not connect to a backend | 503 | `Backend connection failed after retries` |
+| Backend dropped the connection | 502 | `Backend connection lost` |
+| Backend response unreadable | 502 | `Backend response parsing error` |
+| Backend sent nothing in time | 504 | `Request timed out` |
+| Backend replied with an error | the backend's | the backend's |
+| Failure after the first body bytes | 200 (already sent) | `data: {"error": "..."}` at the end of the stream |
+
+The 503s say the request reached no backend. After a 502 or 504, the backend may
+have processed it.
 
 ---
 
