@@ -226,6 +226,11 @@ class StreamingTest(ClusterTestCase):
         print("\nTest: Transfer-Encoding: chunked")
         api_url = NODES["node1"]["api"]
 
+        # Ranvier forwards whatever it has read as one chunk. Without a gap, all
+        # the mock's tokens can arrive together and go out as a single chunk.
+        _set_all_latencies(100)
+        self.addCleanup(_set_all_latencies, 0)
+
         resp = _stream_request(
             api_url, [{"role": "user", "content": "chunked encoding check"}],
         )
