@@ -296,8 +296,13 @@ class HealthCircuitBreakerTest(ClusterTestCase):
     PROJECT_NAME = "ranvier-circuit-breaker-test"
     AUTO_REGISTER_BACKENDS = True
 
+    # The nodes' total time for one request (the default is 300 s). Longer than
+    # the fixed 30 s they wait for a reply, so that test_14 can tell them apart.
+    REQUEST_TIMEOUT_S = 35
+
     # Set once by setUpClass so tearDownClass can restore it.
     _original_env_profile: Optional[str] = None
+    _original_env_timeout: Optional[str] = None
     _original_module_profile: str = "full"
     docker_network: str = ""
 
@@ -309,16 +314,18 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         # setting just the env var is too late for run_compose().
         cls._original_env_profile = os.environ.get("RANVIER_COMPOSE_PROFILE")
         cls._original_module_profile = conftest.COMPOSE_PROFILE
+        cls._original_env_timeout = os.environ.get("RANVIER_REQUEST_TIMEOUT")
 
+        os.environ["RANVIER_REQUEST_TIMEOUT"] = str(cls.REQUEST_TIMEOUT_S)
         os.environ["RANVIER_COMPOSE_PROFILE"] = "full,fault-injection"
         conftest.COMPOSE_PROFILE = "full,fault-injection"
 
         try:
             super().setUpClass()
         except Exception:
-            # Restore profile state even if bring-up failed so subsequent
+            # Restore the environment even if bring-up failed so subsequent
             # test files don't inherit our override.
-            cls._restore_profile_env()
+            cls._restore_env()
             raise
 
         cls.docker_network = get_docker_network_name(cls.PROJECT_NAME)
@@ -329,14 +336,18 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         try:
             super().tearDownClass()
         finally:
-            cls._restore_profile_env()
+            cls._restore_env()
 
     @classmethod
-    def _restore_profile_env(cls) -> None:
-        if cls._original_env_profile is None:
-            os.environ.pop("RANVIER_COMPOSE_PROFILE", None)
-        else:
-            os.environ["RANVIER_COMPOSE_PROFILE"] = cls._original_env_profile
+    def _restore_env(cls) -> None:
+        for name, value in (
+            ("RANVIER_COMPOSE_PROFILE", cls._original_env_profile),
+            ("RANVIER_REQUEST_TIMEOUT", cls._original_env_timeout),
+        ):
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
         conftest.COMPOSE_PROFILE = cls._original_module_profile
 
     def setUp(self) -> None:
@@ -1013,12 +1024,18 @@ class HealthCircuitBreakerTest(ClusterTestCase):
 
         started = time.monotonic()
         resp = post_chat(
-            node1_api, "stalled-backend", timeout=45, padding=8 * 1024 * 1024,
+            node1_api, "stalled-backend", timeout=self.REQUEST_TIMEOUT_S + 15,
+            padding=8 * 1024 * 1024,
         )
         elapsed = time.monotonic() - started
         print(f"  HTTP {resp.status_code} after {elapsed:.1f}s: {resp.text.strip()}")
         self.assertEqual(resp.status_code, 504)
         self.assertIn("Request timed out", resp.text)
+        self.assertGreater(
+            elapsed, self.REQUEST_TIMEOUT_S - 2,
+            "Ranvier timed out waiting for a reply, so it had sent the whole "
+            "request: make the padding larger",
+        )
         self.assertGreater(
             count_timeouts(node1_metrics), initial_timeouts,
             "Expected http_requests_timeout to increment",
