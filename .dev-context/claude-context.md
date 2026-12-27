@@ -110,7 +110,7 @@ src/
   stream_parser.{hpp,cpp}     # Zero-copy chunked + SSE parser
   request_rewriter.hpp        # Inject prompt_token_ids into request body (vLLM schema)
   request_timeout.hpp         # with_timeout wrapper with phase-tagged timeout exceptions
-  deadline_read.hpp           # Socket read with a deadline that cancels the read (never with_timeout(in.read()))
+  deadline_io.hpp             # Socket read/write with a deadline that cancels it (never with_timeout(in.read()))
 
   # Request Processing / Text
   intent_classifier.{hpp,cpp} # AUTOCOMPLETE (FIM) / EDIT / CHAT classification (pure)

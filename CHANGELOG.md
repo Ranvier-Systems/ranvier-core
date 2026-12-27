@@ -6,7 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- **A large request to a backend that has stopped reading now times out.** Ranvier only checked the
+  time before it started sending, so a request bigger than the socket buffers could wait forever and
+  keep its concurrency slot. It now gives up at `request_timeout_seconds` and answers 504, and the
+  timeout counts against the backend's circuit breaker.
+- **A failed backend connection is now closed before it is discarded.** If the last part of a small
+  request was still waiting to be sent, discarding the connection stopped the whole process. That
+  needs a full socket buffer at that moment, and was not seen in practice.
 
 ## [2.4.0] - 2026-12-27
 

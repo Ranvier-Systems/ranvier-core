@@ -21,7 +21,7 @@ Test-only knobs (all default to off so the happy path is unchanged):
     - ``X-Mock-Latency-Ms: N`` request header: override for one request.
 
 * Failure-mode simulation
-    - ``POST /admin/failure-mode?mode=none|status_500|status_503|timeout|reset|no_reply``
+    - ``POST /admin/failure-mode?mode=none|status_500|status_503|timeout|reset|no_reply|no_read``
       sets a sticky mode applied to subsequent chat completions.
     - ``X-Mock-Failure-Mode: <mode>`` request header overrides for one request.
     - ``reset`` flushes a partial SSE chunk then closes the TCP socket
@@ -29,6 +29,7 @@ Test-only knobs (all default to off so the happy path is unchanged):
       truncation.
     - ``timeout`` blocks past a typical client timeout without writing.
     - ``no_reply`` closes the connection without writing.
+    - ``no_read`` blocks like ``timeout``, but without reading the request body.
 
 * Request log
     - ``GET /debug/requests`` returns a JSON list of recently received
@@ -122,7 +123,7 @@ _gpu_cache_usage = _clamp_unit(
 )
 
 VALID_FAILURE_MODES = frozenset(
-    {"none", "status_500", "status_503", "timeout", "reset", "no_reply"}
+    {"none", "status_500", "status_503", "timeout", "reset", "no_reply", "no_read"}
 )
 
 # Bounded ring buffer of recent chat-completion POSTs for /debug/requests.
@@ -611,6 +612,13 @@ class MockBackendHandler(BaseHTTPRequestHandler):
 
     def _handle_chat_completion(self):
         """Simulate a streaming chat completion response."""
+        if self._resolve_failure_mode() == "no_read":
+            print(f"[Backend {BACKEND_ID}] failure-mode=no_read, sleeping "
+                  f"{TIMEOUT_FAILURE_SLEEP_S}s", flush=True)
+            self.close_connection = True  # the unread body is not a next request
+            time.sleep(TIMEOUT_FAILURE_SLEEP_S)
+            return
+
         # Read request body
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length).decode("utf-8") if content_length else ""

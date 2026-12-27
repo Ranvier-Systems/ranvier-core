@@ -126,7 +126,7 @@ RANVIER_COMPOSE_PROFILE=full,fault-injection  python3 -m pytest tests/integratio
 in `docker-compose.test.yml`):
 
 - `MOCK_LATENCY_MS=<int>` — per-chunk SSE delay in milliseconds
-- `MOCK_FAILURE_MODE=none|status_500|status_503|timeout|reset|no_reply` — sticky failure mode
+- `MOCK_FAILURE_MODE=none|status_500|status_503|timeout|reset|no_reply|no_read` — sticky failure mode
 - `MOCK_PREFIX_ECHO=0|1` — echo first 32 chars of the last user message as the first SSE `delta.content`
 
 The same knobs are also settable at runtime via `POST /admin/latency`,
