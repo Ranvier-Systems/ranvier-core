@@ -1660,21 +1660,22 @@ if(Seastar_FOUND)
     )
     gtest_discover_tests(worker_affinity_test)
 
-    # read_with_deadline() Test (BACKLOG section 31)
-    # Boots a 1-shard reactor and times out reads on a silent loopback peer,
-    # destroying the connection each time. Its value is highest under
+    # Socket Deadline and Connection Close Test (BACKLOG section 31)
+    # Boots a 1-shard reactor and times out reads and writes on a loopback peer
+    # that stalls, destroying the connection each time. Its value is highest under
     # `make sanitize-test`. Like the two tests above it provides its own main()
     # and does NOT link GTest::gtest_main.
-    add_executable(deadline_read_test
-      tests/unit/deadline_read_test.cpp
+    add_executable(deadline_io_test
+      tests/unit/deadline_io_test.cpp
     )
-    target_include_directories(deadline_read_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(deadline_read_test
+    target_include_directories(deadline_io_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(deadline_io_test
       PRIVATE
       Seastar::seastar
+      absl::flat_hash_map
       GTest::gtest
     )
-    gtest_discover_tests(deadline_read_test)
+    gtest_discover_tests(deadline_io_test)
 endif()
 
 # Aggregate target that depends on every *_test executable. Lets CI build only

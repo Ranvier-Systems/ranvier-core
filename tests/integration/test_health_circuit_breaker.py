@@ -138,10 +138,13 @@ def served_by(api_url: str, prompt: str, timeout: int = 10) -> Optional[int]:
     return extract_backend_id(body)
 
 
-def post_chat(api_url: str, prompt: str, timeout: int = 10) -> requests.Response:
+def post_chat(
+    api_url: str, prompt: str, timeout: int = 10, padding: int = 0,
+) -> requests.Response:
     """Send one streaming chat request and return the raw reply.
 
-    ``send_chat_request`` drops the text of an error; this keeps it.
+    ``send_chat_request`` drops the text of an error; this keeps it. ``padding``
+    bytes go into a field that Ranvier passes on without tokenizing.
     """
     return requests.post(
         f"{api_url}/v1/chat/completions",
@@ -149,6 +152,7 @@ def post_chat(api_url: str, prompt: str, timeout: int = 10) -> requests.Response
             "model": "test-model",
             "messages": [{"role": "user", "content": prompt}],
             "stream": True,
+            **({"padding": "x" * padding} if padding else {}),
         },
         timeout=timeout,
     )
@@ -192,7 +196,7 @@ def set_failure_mode(admin_url: str, mode: str) -> bool:
     """POST /admin/failure-mode?mode=<mode> on a mock backend.
 
     ``mode`` is one of ``none``, ``status_500``, ``status_503``, ``timeout``,
-    ``reset``, ``no_reply``. Returns True on HTTP 200.
+    ``reset``, ``no_reply``, ``no_read``. Returns True on HTTP 200.
     """
     try:
         resp = requests.post(
@@ -292,8 +296,13 @@ class HealthCircuitBreakerTest(ClusterTestCase):
     PROJECT_NAME = "ranvier-circuit-breaker-test"
     AUTO_REGISTER_BACKENDS = True
 
+    # The nodes' total time for one request (the default is 300 s). Longer than
+    # the fixed 30 s they wait for a reply, so that test_14 can tell them apart.
+    REQUEST_TIMEOUT_S = 35
+
     # Set once by setUpClass so tearDownClass can restore it.
     _original_env_profile: Optional[str] = None
+    _original_env_timeout: Optional[str] = None
     _original_module_profile: str = "full"
     docker_network: str = ""
 
@@ -305,16 +314,18 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         # setting just the env var is too late for run_compose().
         cls._original_env_profile = os.environ.get("RANVIER_COMPOSE_PROFILE")
         cls._original_module_profile = conftest.COMPOSE_PROFILE
+        cls._original_env_timeout = os.environ.get("RANVIER_REQUEST_TIMEOUT")
 
+        os.environ["RANVIER_REQUEST_TIMEOUT"] = str(cls.REQUEST_TIMEOUT_S)
         os.environ["RANVIER_COMPOSE_PROFILE"] = "full,fault-injection"
         conftest.COMPOSE_PROFILE = "full,fault-injection"
 
         try:
             super().setUpClass()
         except Exception:
-            # Restore profile state even if bring-up failed so subsequent
+            # Restore the environment even if bring-up failed so subsequent
             # test files don't inherit our override.
-            cls._restore_profile_env()
+            cls._restore_env()
             raise
 
         cls.docker_network = get_docker_network_name(cls.PROJECT_NAME)
@@ -325,14 +336,18 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         try:
             super().tearDownClass()
         finally:
-            cls._restore_profile_env()
+            cls._restore_env()
 
     @classmethod
-    def _restore_profile_env(cls) -> None:
-        if cls._original_env_profile is None:
-            os.environ.pop("RANVIER_COMPOSE_PROFILE", None)
-        else:
-            os.environ["RANVIER_COMPOSE_PROFILE"] = cls._original_env_profile
+    def _restore_env(cls) -> None:
+        for name, value in (
+            ("RANVIER_COMPOSE_PROFILE", cls._original_env_profile),
+            ("RANVIER_REQUEST_TIMEOUT", cls._original_env_timeout),
+        ):
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
         conftest.COMPOSE_PROFILE = cls._original_module_profile
 
     def setUp(self) -> None:
@@ -986,6 +1001,53 @@ class HealthCircuitBreakerTest(ClusterTestCase):
         self._assert_unavailable(resp, "Backend connection failed after retries")
         print("  PASSED: an unreachable backend is reported as 503")
 
+    def test_14_backend_that_stops_reading_times_out(self):
+        """A backend that stops reading a large request should cost it a timeout.
+
+        The request is bigger than the socket buffers, so Ranvier is still
+        sending when the backend stalls. In 2.4.0 and earlier that send had no
+        timeout (BACKLOG §31): the request then lasts until the mock hangs up
+        after 60 s, past the budget here.
+        """
+        print("\nTest: Timeout while sending to a backend that stops reading")
+
+        node1_api = NODES["node1"]["api"]
+        node1_metrics = NODES["node1"]["metrics"]
+        backend1_admin = BACKEND_ADMIN_URLS["backend1"]
+
+        self._use_only_backends(1)
+        self.assertTrue(
+            set_failure_mode(backend1_admin, "no_read"),
+            "Failed to set backend1 to no_read (old mock image?)",
+        )
+        initial_timeouts = count_timeouts(node1_metrics)
+
+        started = time.monotonic()
+        resp = post_chat(
+            node1_api, "stalled-backend", timeout=self.REQUEST_TIMEOUT_S + 15,
+            padding=8 * 1024 * 1024,
+        )
+        elapsed = time.monotonic() - started
+        print(f"  HTTP {resp.status_code} after {elapsed:.1f}s: {resp.text.strip()}")
+        self.assertEqual(resp.status_code, 504)
+        self.assertIn("Request timed out", resp.text)
+        self.assertGreater(
+            elapsed, self.REQUEST_TIMEOUT_S - 2,
+            "Ranvier timed out waiting for a reply, so it had sent the whole "
+            "request: make the padding larger",
+        )
+        self.assertGreater(
+            count_timeouts(node1_metrics), initial_timeouts,
+            "Expected http_requests_timeout to increment",
+        )
+
+        self.assertTrue(set_failure_mode(backend1_admin, "none"))
+        self.assertEqual(
+            served_by(node1_api, "stalled-backend-recovered"), 1,
+            "node1 should still route to backend1 after the timeout",
+        )
+        print("  PASSED: the send timed out and the node kept serving")
+
 
 # =============================================================================
 # Main
@@ -1002,7 +1064,7 @@ def main():
     print("  - Circuit breaker state transitions (closed → open → half-open → closed)")
     print("  - Fallback to healthy backend")
     print("  - Connection pool reuse and restart recovery")
-    print("  - Slow-backend timeout handling")
+    print("  - Slow-backend timeout handling, also while still sending")
     print("  - Rate-limit metric registration")
     print("")
 

@@ -2446,7 +2446,7 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       Trigger: a backend that accepts the connection and then stalls. No crash has been traced to it;
       the freed block is usually still intact when the event arrives. All but the probe date from
       2.0.0.
-      **Fix:** `read_with_deadline()` (`src/deadline_read.hpp`). At the deadline it shuts down the
+      **Fix:** `read_with_deadline()` (now in `src/deadline_io.hpp`). At the deadline it shuts down the
       socket's input, waits for the read to complete, and only then reports the timeout. The other
       `with_timeout` uses in `src/` wrap connects, DNS lookups and gates, not socket reads.
 - [x] **[HIGH] Get a real sanitizer run on the fix.** Done 2026-12-26 on `851771c`: the Sanitizer Tests
@@ -2504,12 +2504,25 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
 - [ ] **[LOW] Offer the flush fix to Seastar.** One line in `http_chunked_data_sink_impl`:
       `future<> flush() override { return _out.flush(); }`. Then drop `src/http_chunked_flush.cpp` at
       the next Seastar bump.
-- [ ] **[MEDIUM] Sending a request to a backend that has stopped reading has no timeout.** Found by
-      reading. `send_backend_request()` checks the deadline only before it writes, so a request larger
-      than the socket buffers can wait indefinitely and keep its concurrency slot. Also,
-      `ConnectionBundle::close()` does nothing once `is_valid` is false, so a timed-out connection is
-      destroyed without being closed. If its last flush is still pending, `~output_stream` asserts and
-      stops the process; that needs the socket buffer to fill within the last 8 KB of the request.
+- [x] **[MEDIUM] Sending a request to a backend that has stopped reading had no timeout.** Fixed after
+      2.4.0. `send_backend_request()` checked the deadline only before it wrote, so a request larger
+      than the socket buffers could wait indefinitely and keep its concurrency slot. It now sends with
+      `write_with_deadline()` (`src/deadline_io.hpp`), up to the request's own deadline
+      (`request_timeout_seconds`), and answers 504. That timeout is recorded like one while waiting
+      for the reply, so it also counts against the backend's circuit breaker.
+      Second bug, same cause: `ConnectionBundle::close()` did nothing once `is_valid` was false, so a
+      failed connection was destroyed without being closed. If its last flush was still pending,
+      `~output_stream` asserted and stopped the process. `close()` now always closes, and drops unsent
+      output instead of waiting for the peer.
+      **Checked on 2026-12-27** in a small harness, with the two source files, Seastar's stream code
+      and real loopback sockets, but not Seastar's reactor: the old code never finished the send and
+      hit the assertion, the new code did neither. `deadline_io_test` covers both on the real reactor,
+      and `test_health_circuit_breaker.py::test_14` covers the 504.
+- [ ] **[MEDIUM] Sending a reply to a client that has stopped reading has no timeout.** Found by
+      reading, while fixing the item above. `stream_backend_response()` waits for
+      `client_out->write()` with no deadline, so once a reply fills the socket buffers, a client that
+      stays connected without reading keeps its concurrency slot and backend connection for as long as
+      it likes. Decide on the limit first: a slow client that is still reading must not be cut off.
 
 ---
 

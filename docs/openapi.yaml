@@ -236,7 +236,7 @@ paths:
                   value:
                     error: "Server is shutting down"
         '504':
-          description: The backend sent nothing before the timeout. It may still be processing the request.
+          description: The backend sent nothing before the timeout, or stopped reading the request. It may still be processing it.
           content:
             application/json:
               schema:

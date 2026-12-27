@@ -2,7 +2,7 @@
 #include "agent_registry.hpp"
 #include "boundary_detector.hpp"
 #include "cache_event_parser.hpp"
-#include "deadline_read.hpp"
+#include "deadline_io.hpp"
 #include "logging.hpp"
 #include "parse_utils.hpp"
 #include "reactor_shard_count.hpp"
@@ -945,10 +945,18 @@ future<bool> HttpController::send_backend_request(ProxyContext* ctx, ConnectionB
     // Send headers and body separately to avoid concatenating large payloads
     std::exception_ptr rethrow_exception;
     try {
-        co_await bundle->out.write(http_headers);
-        co_await bundle->out.write(ctx->forwarded_body);
+        co_await write_with_deadline(&bundle->fd, &bundle->out, http_headers,
+                                     ctx->request_deadline, "send_request");
+        co_await write_with_deadline(&bundle->fd, &bundle->out, ctx->forwarded_body,
+                                     ctx->request_deadline, "send_request");
         co_await bundle->out.flush();
         co_return true;
+    } catch (const request_timeout_error&) {
+        log_proxy.warn("[{}] Request timeout while sending to backend {} (not reading, or too slowly)",
+                       ctx->request_id, ctx->current_backend);
+        ctx->timed_out = true;
+        bundle->is_valid = false;
+        co_return false;
     } catch (...) {
         auto err_type = classify_connection_error(std::current_exception());
         if (err_type != ConnectionErrorType::NONE) {
@@ -1040,7 +1048,7 @@ future<> HttpController::stream_backend_response(
 
         try {
             // Cancels the read at the deadline, so none is pending when the
-            // bundle is dropped (deadline_read.hpp).
+            // bundle is dropped (deadline_io.hpp).
             auto read_future = read_with_deadline(
                 &bundle->fd, &bundle->in, read_deadline, "stream_chunk");
             chunk = co_await std::move(read_future).handle_exception([&](auto ep) {
@@ -2646,7 +2654,7 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
         // Phase 2: Send HTTP request to backend
         if (!co_await send_backend_request(ctx.get(), bundle.get())) {
             if (ctx->timed_out) {
-                metrics().record_timeout();
+                record_proxy_outcome(ctx.get());
             } else {
                 metrics().record_failure();
             }

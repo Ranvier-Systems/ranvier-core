@@ -126,7 +126,7 @@ RANVIER_COMPOSE_PROFILE=full,fault-injection  python3 -m pytest tests/integratio
 in `docker-compose.test.yml`):
 
 - `MOCK_LATENCY_MS=<int>` — per-chunk SSE delay in milliseconds
-- `MOCK_FAILURE_MODE=none|status_500|status_503|timeout|reset|no_reply` — sticky failure mode
+- `MOCK_FAILURE_MODE=none|status_500|status_503|timeout|reset|no_reply|no_read` — sticky failure mode
 - `MOCK_PREFIX_ECHO=0|1` — echo first 32 chars of the last user message as the first SSE `delta.content`
 
 The same knobs are also settable at runtime via `POST /admin/latency`,
@@ -217,16 +217,16 @@ curl http://localhost:9182/metrics | grep router_cluster_sync
 
 ## Configuration
 
-Test node configurations are in `tests/integration/configs/`:
-
-- `node1.yaml` - Node 1 config (peers: node2, node3)
-- `node2.yaml` - Node 2 config (peers: node1, node3)
-- `node3.yaml` - Node 3 config (peers: node1, node2)
+The test nodes are configured by the environment variables in
+`docker-compose.test.yml`. Everything else is Ranvier's default. The files in
+`tests/integration/configs/` are not mounted or loaded, so their values do not
+apply.
 
 Key settings for testing:
-- `gossip_heartbeat_interval_seconds: 2` - Faster heartbeats
-- `gossip_peer_timeout_seconds: 6` - Quick failure detection
-- `min_token_length: 2` - Learn routes with short prompts
+- `RANVIER_CLUSTER_GOSSIP_HEARTBEAT_INTERVAL=2` - Faster heartbeats
+- `RANVIER_CLUSTER_GOSSIP_PEER_TIMEOUT=6` - Quick failure detection
+- `RANVIER_MIN_TOKEN_LENGTH=2` - Learn routes with short prompts
+- `RANVIER_REQUEST_TIMEOUT` - 300 s, except in `test_health_circuit_breaker.py`, which sets 35 s
 
 ## Mock Backend
 

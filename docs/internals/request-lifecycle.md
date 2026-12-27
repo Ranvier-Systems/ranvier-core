@@ -281,6 +281,10 @@ Connection: keep-alive
 Headers and body are written separately to avoid doubling memory for large
 payloads. Header values are sanitized to prevent CRLF injection.
 
+The send has until the request deadline (`request_timeout_seconds`). If the backend
+stops reading and the socket buffers fill up, the socket is shut down at the
+deadline and the client gets a 504.
+
 Connection errors trigger `CircuitBreaker::record_failure()` and set
 `ctx.connection_error`.
 
@@ -455,7 +459,7 @@ working — backends map on the attributes regardless.
 | Could not connect to a backend | 503 | `Backend connection failed after retries` |
 | Backend dropped the connection | 502 | `Backend connection lost` |
 | Backend response unreadable | 502 | `Backend response parsing error` |
-| Backend sent nothing in time | 504 | `Request timed out` |
+| Backend sent nothing in time, or stopped reading the request | 504 | `Request timed out` |
 | Backend replied with an error | the backend's | the backend's |
 | Failure after the first body bytes | 200 (already sent) | `data: {"error": "..."}` at the end of the stream |
 

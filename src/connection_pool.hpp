@@ -49,7 +49,8 @@ struct BasicConnectionBundle {
     seastar::input_stream<char> in;
     seastar::output_stream<char> out;
     seastar::socket_address addr;
-    bool is_valid = true;
+    bool is_valid = true;    // false: do not reuse. It must still be closed.
+    bool is_closed = false;  // close() has been called
     typename Clock::time_point created_at;
     typename Clock::time_point last_used;
 
@@ -69,7 +70,12 @@ struct BasicConnectionBundle {
         , created_at(Clock::now())
         , last_used(Clock::now()) {}
 
-    /// Close the connection streams (output first, then input).
+    /// Close the connection streams (output first, then input). Does nothing the
+    /// second time, or on a bundle that never had a connection.
+    ///
+    /// Call it on an invalid connection too: destroying an output_stream with a
+    /// flush still pending aborts the process. Output that has not been sent is
+    /// dropped, because a peer that has stopped reading would block it forever.
     ///
     /// @warning This method captures `this` in a Seastar continuation chain.
     /// The caller MUST ensure the bundle outlives the returned future.
@@ -79,9 +85,11 @@ struct BasicConnectionBundle {
     /// Unsafe pattern:
     ///   - `(void)bundle.close()` on a stack/member bundle — use-after-free
     seastar::future<> close() {
-        if (!is_valid) return seastar::make_ready_future<>();
         is_valid = false;
-        return out.close().then([this] {
+        if (is_closed || !fd) return seastar::make_ready_future<>();
+        is_closed = true;
+        fd.shutdown_output();  // fails a pending flush, so that out.close() can finish
+        return out.close().finally([this] {
             return in.close();
         }).handle_exception([addr = this->addr](auto ep) {
             // Rule #9: every catch must log at warn level
