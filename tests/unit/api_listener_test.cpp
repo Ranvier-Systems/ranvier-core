@@ -19,7 +19,6 @@
 #include <seastar/core/seastar.hh>
 #include <seastar/core/sleep.hh>
 #include <seastar/core/smp.hh>
-#include <seastar/core/when_all.hh>
 #include <seastar/http/function_handlers.hh>
 #include <seastar/http/httpd.hh>
 #include <seastar/net/api.hh>
@@ -30,9 +29,13 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <map>
@@ -181,7 +184,11 @@ seastar::future<> disconnect(std::unique_ptr<Client> client) {
     } catch (const std::exception&) {
         // the server may have closed the connection first
     }
-    co_await client->in.close();
+    try {
+        co_await client->in.close();
+    } catch (const std::exception&) {
+        // likewise
+    }
 }
 
 // Which shards answer when several clients are connected at the same time.
@@ -254,22 +261,47 @@ seastar::future<> client_that_reads(
     co_await disconnect(std::move(client));
 }
 
-seastar::future<> run_scheme(
-    std::string scheme, const seastar::tls::credentials_builder* server_tls, ClientTls client_tls) {
-    seastar::httpd::http_server_control server;
-    co_await server.start(scheme + "_listener_test");
-    co_await server.set_routes(add_routes);
-    co_await ranvier::listen_on_every_shard(
-        server, seastar::socket_address(seastar::ipv4_addr("127.0.0.1", 0)), server_tls,
-        kStallLimit);
-    const auto address = seastar::httpd::http_server_tester::listeners(
-        server.server().local()).at(0).local_address();
+// A port that was free a moment ago. Not port 0 for the server: Seastar tells the
+// listeners of the other shards apart by the address they were given.
+uint16_t free_port() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(address);
+    ::bind(fd, reinterpret_cast<sockaddr*>(&address), size);
+    ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size);
+    ::close(fd);
+    return ntohs(address.sin_port);
+}
+
+seastar::future<> run_clients(
+    seastar::httpd::http_server_control* server, std::string scheme,
+    const seastar::tls::credentials_builder* server_tls, ClientTls client_tls) {
+    co_await server->set_routes(add_routes);
+    const seastar::socket_address address(seastar::ipv4_addr("127.0.0.1", free_port()));
+    co_await ranvier::listen_on_every_shard(*server, address, server_tls, kStallLimit);
 
     co_await ask_every_shard(scheme, address, client_tls);
     co_await client_that_never_reads(scheme, address, client_tls);
     co_await client_that_disconnects(scheme, address, client_tls);
     co_await client_that_reads(scheme, address, client_tls);
-    co_await server.stop();
+}
+
+seastar::future<> run_scheme(
+    std::string scheme, const seastar::tls::credentials_builder* server_tls, ClientTls client_tls) {
+    seastar::httpd::http_server_control server;
+    co_await server.start(scheme + "_listener_test");
+    std::exception_ptr error;
+    try {
+        co_await run_clients(&server, scheme, server_tls, client_tls);
+    } catch (...) {
+        error = std::current_exception();
+    }
+    co_await server.stop();  // also after a failure: Seastar aborts if it still runs
+    if (error) {
+        std::rethrow_exception(error);
+    }
 }
 
 seastar::future<> run_all() {
@@ -278,9 +310,8 @@ seastar::future<> run_all() {
     auto client_tls = seastar::make_shared<seastar::tls::certificate_credentials>();
     client_tls->set_x509_trust(g_cert_pem, seastar::tls::x509_crt_format::PEM);
 
-    co_await seastar::when_all_succeed(
-        run_scheme("http", nullptr, nullptr),
-        run_scheme("https", &server_tls, client_tls)).discard_result();
+    co_await run_scheme("http", nullptr, nullptr);
+    co_await run_scheme("https", &server_tls, client_tls);
     g_obs.finished = true;
 }
 
@@ -318,10 +349,9 @@ int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
 
     // gtest_discover_tests lists the cases at build time: no reactor for that.
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] != nullptr && std::string(argv[i]) == "--gtest_list_tests") {
-            return RUN_ALL_TESTS();
-        }
+    // InitGoogleTest() has already taken the flag out of argv.
+    if (GTEST_FLAG_GET(list_tests)) {
+        return RUN_ALL_TESTS();
     }
 
     make_certificate();

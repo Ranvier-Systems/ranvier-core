@@ -300,10 +300,9 @@ int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
 
     // gtest_discover_tests lists the cases at build time: no reactor for that.
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] != nullptr && std::string(argv[i]) == "--gtest_list_tests") {
-            return RUN_ALL_TESTS();
-        }
+    // InitGoogleTest() has already taken the flag out of argv.
+    if (GTEST_FLAG_GET(list_tests)) {
+        return RUN_ALL_TESTS();
     }
 
     seastar::app_template::seastar_options opts;
