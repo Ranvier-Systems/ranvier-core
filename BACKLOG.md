@@ -320,7 +320,7 @@ Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
 
 - [ ] **Migrate the Seastar pin past the C++20 retirement (2026-09-09)**
   _Justification:_ `SEASTAR_REF` is pinned to `837ecedb` (master 2026-07-16), the last state that builds as C++20 on Fedora 39/GCC 13. Upstream retired C++20 (2026-06-17), landed the first C++23-only code on 2026-08-25 (`std::views::zip` in `src/core/prometheus.cc`) and now uses `std::ranges::to`, which needs GCC 14. The pin therefore freezes Seastar bug fixes from mid-July 2026 onward. Separately, Seastar has linked LTTng-UST by default since 2026-07-07 without exporting `Seastar_LTTNG` from its installed CMake config, which breaks every static consumer (`LTTng::UST ... target was not found`); the Dockerfiles pass `--disable-lttng`, and that flag must survive the migration unless upstream fixes the export.
-  _Scope:_ one tracked change: Fedora base to a release with GCC 14+ (39 is EOL), `CMAKE_CXX_STANDARD 23` in `CMakeLists.txt`, `--c++-standard=23` in all three Dockerfiles, a fresh `SEASTAR_REF`, then the full verification ladder (`/validate`) plus a base-image build before merge. Two files depend on Seastar internals and need a look: `src/http_chunked_flush.cpp` (a mangled name) and `src/client_stall_timeout.cpp` (`http_server_tester`, `do_accepts`, the socket interfaces).
+  _Scope:_ one tracked change: Fedora base to a release with GCC 14+ (39 is EOL), `CMAKE_CXX_STANDARD 23` in `CMakeLists.txt`, `--c++-standard=23` in all three Dockerfiles, a fresh `SEASTAR_REF`, then the full verification ladder (`/validate`) plus a base-image build before merge. These depend on Seastar internals and need a look: `src/http_chunked_flush.cpp` (a mangled name) and `src/api_listener.cpp` with `src/client_stall_timeout.cpp` (`http_server_tester`, `do_accepts`, the socket interfaces).
   _Location:_ `Dockerfile.base`, `Dockerfile.base.default-alloc`, `Dockerfile.production`, `CMakeLists.txt`
   _Complexity:_ Medium
 
@@ -2536,12 +2536,22 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       real reactor and through the HTTP server, and `test_streaming.py::test_08` through a whole node.
       Both passed on `c844d52`: with a 5 s limit the stalled client was dropped after 5.3 s, while a
       slow one got its whole 81 MB reply in 20 s.
-- [ ] **[MEDIUM] HTTPS shares one credentials object between all cores.** Found by reading, while
-      fixing the item above; not reproduced. `Application` builds `_tls_creds` once, on shard 0, and
-      every shard's listener keeps the same `seastar::shared_ptr`, whose count is not atomic. Seastar
-      copies it for every accepted connection, so with two or more shards the count can go wrong, and
-      the credentials can be freed while in use. Seastar's own `listen(addr, credentials)` does the
-      same. Fix: build the credentials on each shard, from the same certificate and key.
+- [x] **[HIGH] HTTPS shared one credentials object between all cores.** Fixed after 2.4.1.
+      `Application` built the TLS credentials once, on shard 0, and every shard's listener kept the same
+      `seastar::shared_ptr`, whose count is not atomic. Every HTTPS connection copies that pointer and
+      the one inside it, so with two or more shards the counts could go wrong, and the credentials be
+      freed while in use. Seastar's own `listen(addr, credentials)` does the same. Now each shard
+      builds its own credentials from the same certificate and key (`src/api_listener.cpp`).
+      Reproduced on 2026-12-27 outside Ranvier: two threads that did to one object what two shards do
+      per connection, with Seastar's real pointer, freed it while in use in 3 of 3 runs. One object
+      per thread survived. Not seen in a running Ranvier.
+      Second bug, HTTPS only: when a client disconnects, Seastar's TLS can report the socket's error
+      wrapped in its own (`GNUTLS_E_PUSH_ERROR`). `classify_connection_error()` read only the outer
+      one, so the disconnect was counted as a failure, and the request was missing from the
+      attribution table and the usage ledger. It now looks inside.
+      `api_listener_test` covers both with real HTTP and HTTPS clients on two shards. **Checked on
+      2026-12-27** in a small harness, with Seastar's real TLS code and loopback sockets, but not its
+      reactor.
 
 ---
 

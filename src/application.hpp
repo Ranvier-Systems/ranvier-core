@@ -37,6 +37,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
@@ -244,7 +245,9 @@ private:
     std::unique_ptr<seastar::httpd::http_server_control> _metrics_server;
 
     // TLS credentials (if TLS enabled)
-    seastar::shared_ptr<seastar::tls::server_credentials> _tls_creds;
+    // The API server's certificate and key; each shard builds its own credentials
+    // from it (api_listener.hpp). Empty without TLS.
+    std::optional<seastar::tls::credentials_builder> _tls_builder;
 
     // --- Private Helpers: Local Mode ---
 

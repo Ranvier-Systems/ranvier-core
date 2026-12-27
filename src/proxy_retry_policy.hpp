@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <system_error>
 #include <vector>
@@ -41,6 +42,8 @@ enum class ConnectionErrorType {
 // Classify an exception_ptr as a connection error type.
 // Returns NONE for non-connection errors (including non-system_error exceptions).
 // This is a classifier, not an error handler — callers log as appropriate.
+// Seastar's TLS sockets can wrap the socket's error in one of their own, so an
+// error that holds another one is judged by both.
 inline ConnectionErrorType classify_connection_error(std::exception_ptr ep) {
     if (!ep) return ConnectionErrorType::NONE;
 
@@ -54,6 +57,9 @@ inline ConnectionErrorType classify_connection_error(std::exception_ptr ep) {
         if (e.code() == std::errc::connection_reset ||
             e.code().value() == ECONNRESET) {
             return ConnectionErrorType::CONNECTION_RESET;
+        }
+        if (const auto* outer = dynamic_cast<const std::nested_exception*>(&e)) {
+            return classify_connection_error(outer->nested_ptr());
         }
     } catch (...) {
         // Not a system_error — intentionally returns NONE.

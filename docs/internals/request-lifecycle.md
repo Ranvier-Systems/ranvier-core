@@ -480,6 +480,7 @@ have processed it.
 | File | Role in request path |
 |------|---------------------|
 | `src/http_controller.cpp` | Ingress, proxy orchestration, streaming |
+| `src/api_listener.cpp` | API port listener on every shard, with its own TLS credentials |
 | `src/client_stall_timeout.cpp` | Drops clients that stop reading their reply |
 | `src/router_service.cpp` | Route lookup, learning, backend management |
 | `src/radix_tree.hpp` | ART data structure (O(k) prefix lookup) |

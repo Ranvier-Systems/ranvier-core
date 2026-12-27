@@ -16,8 +16,6 @@
 
 #pragma once
 
-#include <seastar/core/future.hh>
-#include <seastar/http/httpd.hh>
 #include <seastar/net/api.hh>
 
 #include <chrono>
@@ -27,13 +25,5 @@ namespace ranvier {
 // Returns `listener` with that rule applied to every connection it accepts.
 seastar::server_socket drop_stalled_clients(
     seastar::server_socket listener, std::chrono::milliseconds limit);
-
-// Same as server.listen(addr, credentials), with that rule. Null credentials mean
-// plain HTTP.
-seastar::future<> listen_and_drop_stalled_clients(
-    seastar::httpd::http_server_control& server,
-    seastar::socket_address addr,
-    seastar::httpd::http_server::server_credentials_ptr credentials,
-    std::chrono::milliseconds limit);
 
 }  // namespace ranvier
