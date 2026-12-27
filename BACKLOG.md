@@ -2491,10 +2491,11 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       reply ends. Two things fit: in #280, skipping later flushes made TTFT 3.3x worse although the
       first write was still flushed; and in the 2026-10-05 13B run, large-prefix cache hits had a P50
       TTFT of 762 ms, about the time needed to generate 8 KB of SSE events. If it is real, every TTFT
-      measured through Ranvier is too high. `test_streaming.py::test_05` can't catch it: it asks for
-      latency through a header that Ranvier does not forward. **Next:** time the first event through
-      Ranvier with `POST /admin/latency` set on the mock. If confirmed, the fix is a `flush()`
-      override in that sink (a patch to the Seastar build).
+      measured through Ranvier is too high. `test_streaming.py::test_05` now measures it: the mock
+      sends a token every 0.5 s, and each one must reach the client within 0.5 s of when the mock
+      sends it. **Next:** run it. If it fails, the fix is a `flush()` override in that sink (a patch
+      to the Seastar build); then add `test_streaming.py` to the default set in
+      `integration-tests.yml`, which does not run it today.
 - [ ] **[MEDIUM] Sending a request to a backend that has stopped reading has no timeout.** Found by
       reading. `send_backend_request()` checks the deadline only before it writes, so a request larger
       than the socket buffers can wait indefinitely and keep its concurrency slot. Also,
