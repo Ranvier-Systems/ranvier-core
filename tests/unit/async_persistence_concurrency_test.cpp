@@ -212,7 +212,9 @@ TEST_F(AsyncPersistenceConcurrencyTest, ConcurrentQueueDepthReading) {
         threads.emplace_back([&manager, &start_latch, &running,
                               &max_depth_seen, &reads_performed]() {
             start_latch.arrive_and_wait();
-            while (running.load(std::memory_order_relaxed)) {
+            // do-while: the writers can finish before this thread first runs,
+            // and the test expects at least one read.
+            do {
                 size_t depth = manager->queue_depth();
                 size_t current_max = max_depth_seen.load(std::memory_order_relaxed);
                 while (depth > current_max &&
@@ -221,7 +223,7 @@ TEST_F(AsyncPersistenceConcurrencyTest, ConcurrentQueueDepthReading) {
                     current_max = max_depth_seen.load(std::memory_order_relaxed);
                 }
                 reads_performed.fetch_add(1, std::memory_order_relaxed);
-            }
+            } while (running.load(std::memory_order_relaxed));
         });
     }
 
