@@ -2,8 +2,8 @@ apiVersion: v2
 name: ranvier
 description: A Helm chart for deploying Ranvier Core - a distributed LLM router with gossip synchronization
 type: application
-version: 0.5.1
-appVersion: "2.4.1"
+version: 0.6.0
+appVersion: "2.5.0"
 
 home: https://github.com/ranvier-systems/ranvier-core
 sources:
