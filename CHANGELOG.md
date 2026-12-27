@@ -21,10 +21,11 @@ is unchanged.
 routing default changed, and the gossip and SQLite formats are the same. Check the clients that call
 Ranvier, and anything that watches its responses:
 
-- **Reading errors:** a failed request now gets a plain JSON body, `{"error": "..."}`, also when it
-  asked for streaming. It is no longer a `data:` event in the stream. The exception is a backend
-  that fails after its first tokens were sent: that error is still reported in the body, because the
-  200 has already gone out.
+- **Reading errors:** Ranvier's own errors are now a plain JSON body, `{"error": "..."}`, also when the
+  client asked for streaming, and no longer a `data:` event in the stream. An error from the backend
+  is passed on with the backend's own body and content type. The exception is a backend that fails
+  after its first tokens were sent: that is still reported in the stream, because the 200 has already
+  gone out.
 - **Retries:** clients that retry on 5xx, as the OpenAI SDKs do by default, will now retry these
   failures. After a 502 or 504 the backend may still be working on the first attempt, so an
   overloaded backend can get extra load.
