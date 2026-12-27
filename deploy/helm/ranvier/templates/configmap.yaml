@@ -46,6 +46,7 @@ data:
     timeouts:
       connect_timeout_seconds: {{ .Values.config.timeouts.connectTimeoutSeconds }}
       request_timeout_seconds: {{ .Values.config.timeouts.requestTimeoutSeconds }}
+      client_stall_timeout_seconds: {{ .Values.config.timeouts.clientStallTimeoutSeconds }}
 
     rate_limit:
       enabled: {{ .Values.config.rateLimit.enabled }}

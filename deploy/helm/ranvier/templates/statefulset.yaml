@@ -112,6 +112,8 @@ spec:
               value: {{ .Values.config.timeouts.connectTimeoutSeconds | quote }}
             - name: RANVIER_REQUEST_TIMEOUT
               value: {{ .Values.config.timeouts.requestTimeoutSeconds | quote }}
+            - name: RANVIER_CLIENT_STALL_TIMEOUT
+              value: {{ .Values.config.timeouts.clientStallTimeoutSeconds | quote }}
 
             # Rate limiting
             - name: RANVIER_RATE_LIMIT_ENABLED

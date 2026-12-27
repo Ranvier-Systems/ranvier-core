@@ -273,7 +273,8 @@ static void print_config_summary(const std::string& config_path, const ranvier::
     std::cout << "  Pool Size:    " << config.pool.max_connections_per_host << " per host, "
               << config.pool.max_total_connections << " total\n";
     std::cout << "  Timeouts:     " << config.timeouts.connect_timeout.count() << "s connect, "
-              << config.timeouts.request_timeout.count() << "s request\n";
+              << config.timeouts.request_timeout.count() << "s request, "
+              << config.timeouts.client_stall_timeout.count() << "s client stall\n";
     std::cout << "  Min Tokens:   " << config.routing.min_token_length << "\n";
 
     if (config.tls.enabled) {

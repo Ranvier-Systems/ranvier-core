@@ -292,6 +292,9 @@ void RanvierConfig::apply_env_overrides() {
     if (auto v = get_env_as<int>("RANVIER_REQUEST_TIMEOUT")) {
         timeouts.request_timeout = std::chrono::seconds(*v);
     }
+    if (auto v = get_env_as<int>("RANVIER_CLIENT_STALL_TIMEOUT")) {
+        timeouts.client_stall_timeout = std::chrono::seconds(*v);
+    }
 
     // Assets overrides
     if (auto v = get_env("RANVIER_TOKENIZER_PATH")) assets.tokenizer_path = *v;
@@ -1280,6 +1283,9 @@ RanvierConfig RanvierConfig::load_from_string(const std::string& yaml_text) {
             if (t["request_timeout_seconds"]) {
                 config.timeouts.request_timeout = std::chrono::seconds(t["request_timeout_seconds"].as<int>());
             }
+            if (t["client_stall_timeout_seconds"]) {
+                config.timeouts.client_stall_timeout = std::chrono::seconds(t["client_stall_timeout_seconds"].as<int>());
+            }
         }
 
         // Assets section
@@ -2195,6 +2201,9 @@ std::optional<std::string> RanvierConfig::validate(const RanvierConfig& config) 
     }
     if (config.timeouts.request_timeout.count() == 0) {
         return "timeouts.request_timeout must be positive";
+    }
+    if (config.timeouts.client_stall_timeout.count() < 0) {
+        return "timeouts.client_stall_timeout must be 0 (off) or positive";
     }
 
     // Validate TLS settings (if enabled)

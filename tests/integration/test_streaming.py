@@ -15,10 +15,13 @@ from __future__ import annotations
 import json
 import os
 import resource
+import socket
 import sys
+import threading
 import time
 import unittest
 import uuid
+from urllib.parse import urlparse
 
 try:
     import requests
@@ -34,6 +37,7 @@ from conftest import (
     REQUEST_TIMEOUT,
     free_docker_subnet,
     send_chat_request,
+    sum_metric_by_substring,
 )
 
 
@@ -62,6 +66,14 @@ def _set_all_latencies(ms: int) -> None:
     for port in MOCK_BACKEND_PORTS.values():
         requests.post(
             f"http://{DOCKER_HOST}:{port}/admin/latency", params={"ms": ms}, timeout=5,
+        ).raise_for_status()
+
+
+def _set_all_reply_bytes(n: int) -> None:
+    """Make both mocks add ``n`` bytes of content to every reply."""
+    for port in MOCK_BACKEND_PORTS.values():
+        requests.post(
+            f"http://{DOCKER_HOST}:{port}/admin/reply-bytes", params={"n": n}, timeout=5,
         ).raise_for_status()
 
 
@@ -122,7 +134,7 @@ def _stream_request(
 def _read_vm_rss_kb() -> int:
     """Return the current process's RSS in KB from /proc/self/status.
 
-    Falls back to ``getrusage(RUSAGE_SELF).ru_maxrss`` (which is KB on Linux)
+    Falls back to the peak RSS, ``ru_maxrss`` (KB on Linux, bytes on macOS),
     if /proc isn't available.
     """
     try:
@@ -133,7 +145,8 @@ def _read_vm_rss_kb() -> int:
                     return int(line.split()[1])
     except OSError:
         pass
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak // 1024 if sys.platform == "darwin" else peak
 
 
 class StreamingTest(ClusterTestCase):
@@ -142,10 +155,23 @@ class StreamingTest(ClusterTestCase):
     PROJECT_NAME = "ranvier-streaming-test"
     AUTO_REGISTER_BACKENDS = True
 
+    # How long the nodes keep a client that accepts no data (the default is 60 s).
+    CLIENT_STALL_TIMEOUT_S = 5
+
     @classmethod
     def setUpClass(cls):
         free_docker_subnet()
-        super().setUpClass()
+        # Compose reads this when it creates the nodes; later suites get the default.
+        name = "RANVIER_CLIENT_STALL_TIMEOUT"
+        original = os.environ.get(name)
+        os.environ[name] = str(cls.CLIENT_STALL_TIMEOUT_S)
+        try:
+            super().setUpClass()
+        finally:
+            if original is None:
+                del os.environ[name]
+            else:
+                os.environ[name] = original
 
     def setUp(self):
         # Every test starts with a clean admin state so one test's failure
@@ -499,55 +525,153 @@ class StreamingTest(ClusterTestCase):
         """A >10 MB streamed response is consumed without unbounded memory growth."""
         print("\nTest: Large streaming response (>10 MB)")
 
-        # The mock backend currently emits ~4 canned SSE chunks per request
-        # (one per word of "Response from backend N") and offers no
-        # "repeat N times" / "generate N chunks" admin knob.  Without that
-        # knob we can't force a >10 MB response.
-        #
-        # TODO: once BACKLOG §6.1 "Enhance mock backend capabilities" is
-        # extended with a chunk-count or response-size knob (e.g.
-        # ``POST /admin/chunks?count=N`` or ``X-Mock-Chunk-Count`` header),
-        # rewrite this test to:
-        #   1. set chunks so total body > 10 MB,
-        #   2. stream via iter_lines() counting bytes,
-        #   3. assert final line == 'data: [DONE]' and total bytes > 10 MB,
-        #   4. assert VmRSS delta < 50 MB (already plumbed below).
-        self.skipTest(
-            "mock_backend has no chunk-count/response-size knob yet "
-            "(see BACKLOG §6.1 'Enhance mock backend capabilities'); "
-            "unable to force a >10 MB response deterministically"
-        )
+        extra_bytes = 12 * 1024 * 1024
+        _set_all_reply_bytes(extra_bytes)
+        self.addCleanup(_set_all_reply_bytes, 0)
 
-        # The following block is intentionally unreachable today — kept so
-        # the memory-boundedness wiring is in place once the knob lands.
-        api_url = NODES["node1"]["api"]  # pragma: no cover
-        rss_before_kb = _read_vm_rss_kb()  # pragma: no cover
-        resp = _stream_request(  # pragma: no cover
-            api_url,
+        rss_before_kb = _read_vm_rss_kb()
+        resp = _stream_request(
+            NODES["node1"]["api"],
             [{"role": "user", "content": "stream big please"}],
-            extra_headers={"X-Mock-Chunk-Count": "200000"},
-            timeout=120,
+            timeout=60,
         )
-        self.assertEqual(resp.status_code, 200)  # pragma: no cover
+        self.assertEqual(resp.status_code, 200)
 
-        total_bytes = 0  # pragma: no cover
-        last_nonempty = b""  # pragma: no cover
-        for raw in resp.iter_lines():  # pragma: no cover
+        total_bytes = 0
+        last_nonempty = b""
+        for raw in resp.iter_lines():
             if not raw:
                 continue
             total_bytes += len(raw)
             last_nonempty = raw
+        rss_delta_mb = (_read_vm_rss_kb() - rss_before_kb) / 1024.0
 
-        rss_after_kb = _read_vm_rss_kb()  # pragma: no cover
-        rss_delta_mb = (rss_after_kb - rss_before_kb) / 1024.0  # pragma: no cover
-
-        self.assertGreater(total_bytes, 10 * 1024 * 1024)  # pragma: no cover
-        self.assertEqual(last_nonempty, b"data: [DONE]")  # pragma: no cover
-        self.assertLess(  # pragma: no cover
+        self.assertGreater(total_bytes, extra_bytes)
+        self.assertEqual(last_nonempty, b"data: [DONE]")
+        self.assertLess(
             rss_delta_mb, 50.0,
             f"RSS grew by {rss_delta_mb:.1f} MB while streaming "
-            f"{total_bytes / (1024*1024):.1f} MB — memory not bounded",
+            f"{total_bytes / (1024*1024):.1f} MB - memory not bounded",
         )
+        print(f"  PASSED ({total_bytes / (1024*1024):.1f} MB)")
+
+    # ------------------------------------------------------------------
+    # test_08: a client that stops reading (BACKLOG section 31)
+    # ------------------------------------------------------------------
+
+    def test_08_client_that_stops_reading_is_dropped(self):
+        """A client that stops reading is dropped; one that reads slowly is not.
+
+        Both ask for a reply that is larger than every buffer on the way, so
+        Ranvier has to wait for each of them. The slow one takes several times
+        the limit.
+        """
+        print("\nTest: Client that stops reading is dropped, slow client is not")
+        reply_bytes = 80 * 1024 * 1024
+        rate = 4 * 1024 * 1024  # bytes per second: 20 s for the slow client
+        metrics_url = NODES["node1"]["metrics"]
+        _set_all_reply_bytes(reply_bytes)
+        self.addCleanup(_set_all_reply_bytes, 0)
+
+        self._wait_for_active_requests(metrics_url, 0, timeout_s=10)
+        slow_result = {}
+        slow_socket = self._open_raw_stream("slow client")
+        slow = threading.Thread(
+            target=lambda: slow_result.update(self._read_raw_stream(slow_socket, rate)),
+            daemon=True,
+        )
+        slow.start()
+        stalled_socket = self._open_raw_stream("client that stops reading")
+        start = time.monotonic()
+        self._wait_for_active_requests(metrics_url, 2, timeout_s=4)
+
+        # One of the two requests ends: the stalled one, as the rest shows.
+        limit = self.CLIENT_STALL_TIMEOUT_S
+        self._wait_for_active_requests(metrics_url, 1, timeout_s=limit + 7)
+        elapsed = time.monotonic() - start
+        print(f"  A request ended after {elapsed:.1f}s (limit {limit}s)")
+        self.assertGreater(elapsed, limit - 1, "Dropped before the limit")
+        self.assertTrue(slow.is_alive(), "The slow client ended first")
+
+        # What was already on its way is still delivered, but not the whole reply.
+        stalled_result = self._read_raw_stream(stalled_socket)
+        print(f"  Stalled client: {stalled_result}")
+        self.assertFalse(stalled_result["done"], "The stalled client was not dropped")
+        self.assertLess(stalled_result["received"], reply_bytes)
+
+        slow.join(timeout=60)
+        self.assertFalse(slow.is_alive(), "The slow client is still waiting")
+        print(f"  Slow client: {slow_result}")
+        self.assertTrue(slow_result.get("done"), "The slow client was cut off")
+        self.assertGreater(slow_result["received"], reply_bytes)
+        self.assertGreater(slow_result["seconds"], 2 * limit)
+
+        # Nothing is left behind, and the node keeps serving.
+        self._wait_for_active_requests(metrics_url, 0, timeout_s=10)
+        _set_all_reply_bytes(0)
+        status, text, _ = send_chat_request(
+            NODES["node1"]["api"], [{"role": "user", "content": "still serving?"}],
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(text)
+        print("  PASSED")
+
+    def _wait_for_active_requests(self, metrics_url, expected, timeout_s):
+        """Wait until node1 is working on exactly ``expected`` requests."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            active = sum_metric_by_substring(metrics_url, "active_proxy_requests")
+            if active == expected:
+                return
+            if time.monotonic() > deadline:
+                self.fail(f"{active:.0f} active requests after {timeout_s}s, "
+                          f"expected {expected}")
+            time.sleep(0.1)
+
+    def _open_raw_stream(self, content):
+        """Send a chat request over a plain socket and return the socket, unread."""
+        url = urlparse(NODES["node1"]["api"])
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(sock.close)
+        # Fixed and small, so that it fills up quickly. Has to precede connect().
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+        sock.settimeout(30)
+        sock.connect((url.hostname, url.port))
+        body = json.dumps({
+            "model": "test-model", "stream": True,
+            "messages": [{"role": "user", "content": content}],
+        })
+        sock.sendall((
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: {url.netloc}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+            f"{body}"
+        ).encode())
+        return sock
+
+    @staticmethod
+    def _read_raw_stream(sock, bytes_per_second=None):
+        """Read a reply to its end, at a limited speed if one is given."""
+        start = time.monotonic()
+        received = 0
+        tail = b""
+        try:
+            while b"data: [DONE]" not in tail:
+                data = sock.recv(64 * 1024)
+                if not data:
+                    break
+                received += len(data)
+                tail = (tail + data)[-64:]
+                if bytes_per_second:
+                    ahead = received / bytes_per_second - (time.monotonic() - start)
+                    if ahead > 0:
+                        time.sleep(ahead)
+        except ConnectionResetError:
+            pass  # also an end
+        return {"received": received, "done": b"data: [DONE]" in tail,
+                "seconds": round(time.monotonic() - start, 1)}
 
 
 if __name__ == "__main__":

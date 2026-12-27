@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `timeouts.client_stall_timeout_seconds` (`RANVIER_CLIENT_STALL_TIMEOUT`, Helm
+  `config.timeouts.clientStallTimeoutSeconds`): how long Ranvier keeps a client that accepts no data.
+  60 by default, 0 turns it off. Read at startup.
+
+### Fixed
+
+- **A client that stops reading its reply no longer holds a request open.** Such a client could keep
+  its concurrency slot and its backend connection for as long as it stayed connected. Ranvier now
+  closes the connection once the client has accepted no data at all for 60 seconds while part of the
+  reply was waiting. A slow client that keeps reading is not affected, and neither is an idle one.
+  BACKLOG §31.
+
 ## [2.4.1] - 2026-12-27
 
 Two fixes for backends that accept a request and then stop reading it. Both problems date from 2.0.0

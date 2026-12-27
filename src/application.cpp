@@ -2,6 +2,7 @@
 
 #include "application.hpp"
 #include "admission_policy.hpp"
+#include "client_stall_timeout.hpp"
 #include "config_loader_async.hpp"
 #include "dashboard_resource.hpp"
 #include "gossip_service.hpp"
@@ -1572,7 +1573,10 @@ seastar::future<> Application::start_servers() {
 
     auto api_addr = seastar::socket_address(
         seastar::ipv4_addr(_config.server.bind_address, _config.server.api_port));
-    if (_tls_creds) {
+    if (_config.timeouts.client_stall_timeout.count() > 0) {
+        co_await listen_and_drop_stalled_clients(
+            *_api_server, api_addr, _tls_creds, _config.timeouts.client_stall_timeout);
+    } else if (_tls_creds) {
         co_await _api_server->listen(api_addr, _tls_creds);
     } else {
         co_await _api_server->listen(api_addr);

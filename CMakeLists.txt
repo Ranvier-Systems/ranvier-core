@@ -290,6 +290,7 @@ static GLOBAL: Jemalloc = Jemalloc;
       src/alignment_prober.cpp
       src/application.cpp
       src/async_persistence.cpp
+      src/client_stall_timeout.cpp
       src/config_loader.cpp
       src/config_loader_async.cpp
       src/crypto_offloader.cpp
@@ -1343,6 +1344,7 @@ if(Seastar_FOUND)
       src/agent_registry.cpp
       src/alignment_prober.cpp
       src/application.cpp
+      src/client_stall_timeout.cpp
       src/config_loader.cpp
       src/config_loader_async.cpp
       src/crypto_offloader.cpp
@@ -1676,6 +1678,22 @@ if(Seastar_FOUND)
       GTest::gtest
     )
     gtest_discover_tests(deadline_io_test)
+
+    # Client Stall Timeout Test (BACKLOG section 31)
+    # Boots a 1-shard reactor and sends replies to loopback clients that stop
+    # reading, read slowly or stay idle, over a plain socket and through Seastar's
+    # HTTP server. Provides its own main(), like deadline_io_test.
+    add_executable(client_stall_timeout_test
+      tests/unit/client_stall_timeout_test.cpp
+      src/client_stall_timeout.cpp
+    )
+    target_include_directories(client_stall_timeout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(client_stall_timeout_test
+      PRIVATE
+      Seastar::seastar
+      GTest::gtest
+    )
+    gtest_discover_tests(client_stall_timeout_test)
 endif()
 
 # Aggregate target that depends on every *_test executable. Lets CI build only
