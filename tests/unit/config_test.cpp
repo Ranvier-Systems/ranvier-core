@@ -17,6 +17,7 @@ protected:
     void SetUp() override {
         // Clear any environment variables that might interfere
         unsetenv("RANVIER_API_PORT");
+        unsetenv("RANVIER_CLIENT_STALL_TIMEOUT");
         unsetenv("RANVIER_METRICS_PORT");
         unsetenv("RANVIER_BIND_ADDRESS");
         unsetenv("RANVIER_DB_PATH");
@@ -140,6 +141,7 @@ TEST_F(ConfigTest, DefaultsReturnExpectedValues) {
     // Timeout defaults
     EXPECT_EQ(config.timeouts.connect_timeout.count(), 5);
     EXPECT_EQ(config.timeouts.request_timeout.count(), 300);
+    EXPECT_EQ(config.timeouts.client_stall_timeout.count(), 60);
 
     // Assets defaults
     EXPECT_EQ(config.assets.tokenizer_path, "assets/gpt2.json");
@@ -203,6 +205,7 @@ routing:
 timeouts:
   connect_timeout_seconds: 10
   request_timeout_seconds: 600
+  client_stall_timeout_seconds: 0
 
 assets:
   tokenizer_path: "/models/tokenizer.json"
@@ -265,6 +268,7 @@ circuit_breaker:
     // Timeouts
     EXPECT_EQ(config.timeouts.connect_timeout.count(), 10);
     EXPECT_EQ(config.timeouts.request_timeout.count(), 600);
+    EXPECT_EQ(config.timeouts.client_stall_timeout.count(), 0) << "0 (off) must be accepted";
 
     // Assets
     EXPECT_EQ(config.assets.tokenizer_path, "/models/tokenizer.json");
@@ -372,6 +376,21 @@ TEST_F(ConfigTest, EnvironmentVariablesOverrideDefaults) {
 }
 
 // Test invalid environment variables are ignored
+TEST_F(ConfigTest, ClientStallTimeoutFromEnvAndValidation) {
+    setenv("RANVIER_CLIENT_STALL_TIMEOUT", "15", 1);
+    auto config = RanvierConfig::defaults();
+    EXPECT_EQ(config.timeouts.client_stall_timeout.count(), 15);
+    EXPECT_FALSE(RanvierConfig::validate(config).has_value());
+
+    config.timeouts.client_stall_timeout = std::chrono::seconds(0);  // off
+    EXPECT_FALSE(RanvierConfig::validate(config).has_value());
+
+    config.timeouts.client_stall_timeout = std::chrono::seconds(-1);
+    auto error = RanvierConfig::validate(config);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("client_stall_timeout"), std::string::npos);
+}
+
 TEST_F(ConfigTest, RoutingModeLeastLoadedParsesFromYamlAndEnv) {
     writeTestConfig("test_mode.yaml", R"(
 routing:
@@ -545,6 +564,7 @@ TEST_F(ConfigTest, StructsHaveCorrectDefaults) {
     TimeoutConfig timeouts;
     EXPECT_EQ(timeouts.connect_timeout.count(), 5);
     EXPECT_EQ(timeouts.request_timeout.count(), 300);
+    EXPECT_EQ(timeouts.client_stall_timeout.count(), 60);
 
     AssetsConfig assets;
     EXPECT_EQ(assets.tokenizer_path, "assets/gpt2.json");

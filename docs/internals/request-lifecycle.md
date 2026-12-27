@@ -349,6 +349,12 @@ while true:
     if waiting for the first body bytes and there are some → return
 ```
 
+A write waits for as long as the client keeps reading. If the client accepts no data
+at all for `client_stall_timeout_seconds` (60 by default), its socket is shut down
+and the write fails with EPIPE, as if the client had disconnected. This happens
+below Seastar's HTTP server, in the sockets that the API port's listener hands out
+(`src/client_stall_timeout.cpp`), so it applies to every reply on that port.
+
 ### Route learning
 
 `RouterService::learn_route_global()` in `src/router_service.cpp`:
@@ -462,6 +468,7 @@ working — backends map on the attributes regardless.
 | Backend sent nothing in time, or stopped reading the request | 504 | `Request timed out` |
 | Backend replied with an error | the backend's | the backend's |
 | Failure after the first body bytes | 200 (already sent) | `data: {"error": "..."}` at the end of the stream |
+| Client accepted no data for `client_stall_timeout_seconds` | 200 (already sent) | cut off; the connection is closed |
 
 The 503s say the request reached no backend. After a 502 or 504, the backend may
 have processed it.
@@ -473,6 +480,7 @@ have processed it.
 | File | Role in request path |
 |------|---------------------|
 | `src/http_controller.cpp` | Ingress, proxy orchestration, streaming |
+| `src/client_stall_timeout.cpp` | Drops clients that stop reading their reply |
 | `src/router_service.cpp` | Route lookup, learning, backend management |
 | `src/radix_tree.hpp` | ART data structure (O(k) prefix lookup) |
 | `src/tokenizer_service.cpp` | BPE tokenization with LRU cache |

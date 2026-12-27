@@ -171,6 +171,11 @@ timeouts:
   # Set high enough for LLM inference - 5 minutes default handles most generation tasks
   request_timeout_seconds: 300
 
+  # Close a client's connection once it has accepted no data for this many seconds
+  # while part of a reply was waiting for it (RANVIER_CLIENT_STALL_TIMEOUT)
+  # A slow client that keeps reading is not affected. 0 = never. Read at startup.
+  client_stall_timeout_seconds: 60
+
 # Asset paths
 assets:
   # Path to GPT-2 tokenizer vocabulary JSON file (RANVIER_TOKENIZER_PATH)

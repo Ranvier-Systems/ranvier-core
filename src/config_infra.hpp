@@ -84,6 +84,9 @@ struct PoolConfig {
 struct TimeoutConfig {
     std::chrono::seconds connect_timeout{5};      // Timeout for establishing backend connection
     std::chrono::seconds request_timeout{300};    // Total timeout for entire request (5 min for LLM inference)
+    // Close a client's connection once it has accepted no data for this long while
+    // data was waiting for it (client_stall_timeout.hpp). 0 = never. Read at startup.
+    std::chrono::seconds client_stall_timeout{60};
 };
 
 // =============================================================================

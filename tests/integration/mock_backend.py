@@ -20,6 +20,10 @@ Test-only knobs (all default to off so the happy path is unchanged):
     - ``POST /admin/latency?ms=N``: update the default at runtime.
     - ``X-Mock-Latency-Ms: N`` request header: override for one request.
 
+* Large replies
+    - ``POST /admin/reply-bytes?n=N``: add N bytes of content to every reply, in
+      16 KB chunks after the canned words (rounded down; 0 = off).
+
 * Failure-mode simulation
     - ``POST /admin/failure-mode?mode=none|status_500|status_503|timeout|reset|no_reply|no_read``
       sets a sticky mode applied to subsequent chat completions.
@@ -69,6 +73,7 @@ Test-only knobs (all default to off so the happy path is unchanged):
       subscriber can tell), or stop.
 """
 
+import itertools
 import json
 import os
 import struct
@@ -102,6 +107,9 @@ _keepalive_enabled = os.environ.get("MOCK_KEEPALIVE", "0") == "1"
 _latency_ms = max(0, int(os.environ.get("MOCK_LATENCY_MS", "0") or "0"))
 _failure_mode = "none"  # one of VALID_FAILURE_MODES
 _prefix_echo_enabled = os.environ.get("MOCK_PREFIX_ECHO", "0") == "1"
+_reply_bytes = 0  # extra content per reply, sent in pieces of FILLER
+
+FILLER = "x" * (16 * 1024)
 
 
 def _clamp_unit(value: float) -> float:
@@ -325,6 +333,8 @@ class MockBackendHandler(BaseHTTPRequestHandler):
             self._handle_admin_keepalive()
         elif parsed.path == "/admin/latency":
             self._handle_admin_latency()
+        elif parsed.path == "/admin/reply-bytes":
+            self._handle_admin_reply_bytes()
         elif parsed.path == "/admin/failure-mode":
             self._handle_admin_failure_mode()
         elif parsed.path == "/admin/prefix-echo":
@@ -434,6 +444,20 @@ class MockBackendHandler(BaseHTTPRequestHandler):
             _latency_ms = ms
         print(f"[Backend {BACKEND_ID}] Latency set to: {ms}ms", flush=True)
         self._send_json(200, {"latency_ms": ms})
+
+    def _handle_admin_reply_bytes(self):
+        """Set the extra content per reply. POST /admin/reply-bytes?n=N"""
+        global _reply_bytes
+        raw = parse_qs(urlparse(self.path).query).get("n", ["0"])[0]
+        try:
+            n = max(0, int(raw))
+        except ValueError:
+            self._send_json(400, {"error": f"invalid n: {raw!r}"})
+            return
+        with _state_lock:
+            _reply_bytes = n
+        print(f"[Backend {BACKEND_ID}] Extra reply content set to: {n} bytes", flush=True)
+        self._send_json(200, {"reply_bytes": n})
 
     def _handle_admin_failure_mode(self):
         """Set sticky failure mode. POST /admin/failure-mode?mode=<mode>"""
@@ -710,6 +734,7 @@ class MockBackendHandler(BaseHTTPRequestHandler):
         # Determine whether to keep the connection open. A reset always closes.
         with _state_lock:
             keepalive = _keepalive_enabled
+            reply_bytes = _reply_bytes
 
         # Send streaming response with chunked transfer encoding
         self.send_response(200)
@@ -732,6 +757,7 @@ class MockBackendHandler(BaseHTTPRequestHandler):
             chunks_content = [prompt[:32]] + [w + " " for w in canned_words]
         else:
             chunks_content = [w + " " for w in canned_words]
+        filler = itertools.repeat(FILLER, reply_bytes // len(FILLER))
 
         # 0 means no artificial delay. The old 10 ms-per-chunk floor put a hard
         # 40 ms under every request, which hid Ranvier's own share from the CI
@@ -739,7 +765,7 @@ class MockBackendHandler(BaseHTTPRequestHandler):
         latency_s = latency_ms / 1000.0
 
         try:
-            for i, content in enumerate(chunks_content):
+            for i, content in enumerate(itertools.chain(chunks_content, filler)):
                 chunk_data = {
                     "id": f"chatcmpl-{request_id}",
                     "object": "chat.completion.chunk",

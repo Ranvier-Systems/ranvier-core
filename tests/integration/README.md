@@ -131,7 +131,8 @@ in `docker-compose.test.yml`):
 
 The same knobs are also settable at runtime via `POST /admin/latency`,
 `POST /admin/failure-mode`, and per-request `X-Mock-Latency-Ms` /
-`X-Mock-Failure-Mode` / `X-Mock-Prefix-Echo` headers.
+`X-Mock-Failure-Mode` / `X-Mock-Prefix-Echo` headers. `POST /admin/reply-bytes?n=<int>`
+adds that much content to every reply (runtime only).
 
 ### Build Optimization
 
@@ -227,6 +228,7 @@ Key settings for testing:
 - `RANVIER_CLUSTER_GOSSIP_PEER_TIMEOUT=6` - Quick failure detection
 - `RANVIER_MIN_TOKEN_LENGTH=2` - Learn routes with short prompts
 - `RANVIER_REQUEST_TIMEOUT` - 300 s, except in `test_health_circuit_breaker.py`, which sets 35 s
+- `RANVIER_CLIENT_STALL_TIMEOUT` - 60 s, except in `test_streaming.py`, which sets 5 s
 
 ## Mock Backend
 

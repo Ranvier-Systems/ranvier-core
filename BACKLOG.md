@@ -320,7 +320,7 @@ Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
 
 - [ ] **Migrate the Seastar pin past the C++20 retirement (2026-09-09)**
   _Justification:_ `SEASTAR_REF` is pinned to `837ecedb` (master 2026-07-16), the last state that builds as C++20 on Fedora 39/GCC 13. Upstream retired C++20 (2026-06-17), landed the first C++23-only code on 2026-08-25 (`std::views::zip` in `src/core/prometheus.cc`) and now uses `std::ranges::to`, which needs GCC 14. The pin therefore freezes Seastar bug fixes from mid-July 2026 onward. Separately, Seastar has linked LTTng-UST by default since 2026-07-07 without exporting `Seastar_LTTNG` from its installed CMake config, which breaks every static consumer (`LTTng::UST ... target was not found`); the Dockerfiles pass `--disable-lttng`, and that flag must survive the migration unless upstream fixes the export.
-  _Scope:_ one tracked change: Fedora base to a release with GCC 14+ (39 is EOL), `CMAKE_CXX_STANDARD 23` in `CMakeLists.txt`, `--c++-standard=23` in all three Dockerfiles, a fresh `SEASTAR_REF`, then the full verification ladder (`/validate`) plus a base-image build before merge.
+  _Scope:_ one tracked change: Fedora base to a release with GCC 14+ (39 is EOL), `CMAKE_CXX_STANDARD 23` in `CMakeLists.txt`, `--c++-standard=23` in all three Dockerfiles, a fresh `SEASTAR_REF`, then the full verification ladder (`/validate`) plus a base-image build before merge. Two files depend on Seastar internals and need a look: `src/http_chunked_flush.cpp` (a mangled name) and `src/client_stall_timeout.cpp` (`http_server_tester`, `do_accepts`, the socket interfaces).
   _Location:_ `Dockerfile.base`, `Dockerfile.base.default-alloc`, `Dockerfile.production`, `CMakeLists.txt`
   _Complexity:_ Medium
 
@@ -2519,11 +2519,28 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       hit the assertion, the new code did neither. `deadline_io_test` covers both on the real reactor,
       and `test_health_circuit_breaker.py::test_14` covers the 504. Both passed on `469650d`, the
       first also in the Sanitizer Tests run, which reported no memory errors.
-- [ ] **[MEDIUM] Sending a reply to a client that has stopped reading has no timeout.** Found by
-      reading, while fixing the item above. `stream_backend_response()` waits for
-      `client_out->write()` with no deadline, so once a reply fills the socket buffers, a client that
-      stays connected without reading keeps its concurrency slot and backend connection for as long as
-      it likes. Decide on the limit first: a slow client that is still reading must not be cut off.
+- [x] **[MEDIUM] Sending a reply to a client that has stopped reading had no timeout.** Fixed after
+      2.4.1. `stream_backend_response()` waits for `client_out->write()` with no deadline, so once a
+      reply filled the socket buffers, a client that stayed connected without reading kept its
+      concurrency slot and backend connection for good. Now a client that accepts no data at all for
+      `client_stall_timeout_seconds` (60) is disconnected, and any progress starts the time again
+      (`src/client_stall_timeout.cpp`). It covers every reply on the API port, not only proxied ones.
+      Ranvier watches the kernel's count of acknowledged bytes (`tcpi_bytes_acked`) while a write is
+      blocked. **Do not replace that with `TCP_USER_TIMEOUT`:** tried on 2026-12-27 (kernel 6.18) with
+      a 3 s limit, it also dropped nearly every client that was still reading slowly.
+      Known limit: a client's system reports progress only after the client has read about 1/16 of its
+      receive buffer. In 60 s that is about 8 KB for a 128 KB buffer, and about 400 KB for one that has
+      grown to 6 MB. A client that reads even less looks stalled.
+      **Checked on 2026-12-27** in a small harness, with this source file, Seastar's stream code and
+      real loopback sockets, but not Seastar's reactor. `client_stall_timeout_test` covers it on the
+      real reactor and through the HTTP server, and `test_streaming.py::test_08` through a whole node;
+      neither has run yet.
+- [ ] **[MEDIUM] HTTPS shares one credentials object between all cores.** Found by reading, while
+      fixing the item above; not reproduced. `Application` builds `_tls_creds` once, on shard 0, and
+      every shard's listener keeps the same `seastar::shared_ptr`, whose count is not atomic. Seastar
+      copies it for every accepted connection, so with two or more shards the count can go wrong, and
+      the credentials can be freed while in use. Seastar's own `listen(addr, credentials)` does the
+      same. Fix: build the credentials on each shard, from the same certificate and key.
 
 ---
 

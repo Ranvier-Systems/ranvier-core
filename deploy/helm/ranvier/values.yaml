@@ -87,6 +87,8 @@ config:
   timeouts:
     connectTimeoutSeconds: 5
     requestTimeoutSeconds: 300
+    # Drop a client that accepts no data for this long during a reply (0 = never)
+    clientStallTimeoutSeconds: 60
 
   # Rate limiting
   rateLimit:
