@@ -299,6 +299,7 @@ static GLOBAL: Jemalloc = Jemalloc;
       src/gossip_service.cpp
       src/gossip_transport.cpp
       src/health_service.cpp
+      src/http_chunked_flush.cpp
       src/http_controller.cpp
       src/intent_classifier.cpp
       src/k8s_discovery_service.cpp
@@ -324,6 +325,16 @@ static GLOBAL: Jemalloc = Jemalloc;
         ${CMAKE_BINARY_DIR}/generated
         ${SQLITE3_INCLUDE_DIRS}
     )
+
+    # Streamed replies: Seastar's chunked sink drops flush(), so redirect the
+    # function that creates it to src/http_chunked_flush.cpp, which explains why.
+    # --undefined makes the linker take that file out of the ranvier_core
+    # archive; nothing else refers to it. PUBLIC so every binary gets both.
+    set(SEASTAR_CHUNKED_STREAM
+        _ZN7seastar4http8internal31make_http_chunked_output_streamERNS_13output_streamIcEE)
+    target_link_options(ranvier_core PUBLIC
+        "LINKER:--wrap=${SEASTAR_CHUNKED_STREAM}"
+        "LINKER:--undefined=__wrap_${SEASTAR_CHUNKED_STREAM}")
 
     # Debug metrics configuration (optional)
     # Enables 8 additional gossip metrics for crypto offload debugging

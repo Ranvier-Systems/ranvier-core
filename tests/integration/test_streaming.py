@@ -53,6 +53,18 @@ def _set_all_failure_modes(mode: str) -> None:
         _set_failure_mode(bid, mode)
 
 
+def _set_all_latencies(ms: int) -> None:
+    """Make both mocks wait ``ms`` after each token.
+
+    Ranvier does not forward ``X-Mock-Latency-Ms``, so the header has no effect
+    on a request that goes through it.
+    """
+    for port in MOCK_BACKEND_PORTS.values():
+        requests.post(
+            f"http://{DOCKER_HOST}:{port}/admin/latency", params={"ms": ms}, timeout=5,
+        ).raise_for_status()
+
+
 def _get_debug_requests(backend_id: int):
     port = MOCK_BACKEND_PORTS[backend_id]
     resp = requests.get(
@@ -203,21 +215,19 @@ class StreamingTest(ClusterTestCase):
         print(f"  PASSED ({chunk_count} chunks)")
 
     # ------------------------------------------------------------------
-    # test_02: Transfer-Encoding: chunked, no Content-Length, actually streamed
+    # test_02: Transfer-Encoding: chunked, no Content-Length
     # ------------------------------------------------------------------
 
     def test_02_chunked_transfer_encoding(self):
-        """Response uses chunked encoding and is actually streamed."""
-        print("\nTest: Transfer-Encoding: chunked with incremental delivery")
+        """Response uses chunked encoding, in more than one chunk.
+
+        This says nothing about when the chunks arrive; test_05 checks that.
+        """
+        print("\nTest: Transfer-Encoding: chunked")
         api_url = NODES["node1"]["api"]
 
-        # Add per-chunk latency so buffering vs. streaming is observable:
-        # with 100ms between chunks, a buffered proxy delivers all bytes in
-        # one read, while a streaming proxy delivers multiple.
         resp = _stream_request(
-            api_url,
-            [{"role": "user", "content": "chunked encoding check"}],
-            extra_headers={"X-Mock-Latency-Ms": "100"},
+            api_url, [{"role": "user", "content": "chunked encoding check"}],
         )
         self.assertEqual(resp.status_code, 200)
 
@@ -241,10 +251,9 @@ class StreamingTest(ClusterTestCase):
         self.assertTrue(total_bytes > 0, "Expected non-empty body")
         self.assertGreater(
             reads_with_data, 1,
-            "Response was delivered in a single read — either the proxy "
-            "buffered the whole body or the mock backend collapsed chunks",
+            "Expected the response in more than one chunk",
         )
-        print(f"  PASSED ({reads_with_data} reads, {total_bytes} bytes)")
+        print(f"  PASSED ({reads_with_data} chunks, {total_bytes} bytes)")
 
     # ------------------------------------------------------------------
     # test_03: [DONE] is the final non-empty data: line
@@ -366,46 +375,51 @@ class StreamingTest(ClusterTestCase):
         print("  PASSED")
 
     # ------------------------------------------------------------------
-    # test_05: Slow backend doesn't stall headers
+    # test_05: tokens arrive as the backend sends them
     # ------------------------------------------------------------------
 
-    def test_05_slow_backend_does_not_stall_headers(self):
-        """Headers flush before the body finishes even with per-chunk latency."""
-        print("\nTest: Slow backend does not stall response headers")
-        api_url = NODES["node1"]["api"]
+    def test_05_first_token_is_not_held_back(self):
+        """Each token should reach the client when the backend sends it.
 
-        headers_budget_s = 2.0
+        The mock sends one token every ``gap_s``. The same request goes to the
+        mock directly and through Ranvier, and every event has to arrive less
+        than one gap later through Ranvier. If Ranvier holds a short reply back
+        until it is complete, the first token arrives with the last one.
+        """
+        print("\nTest: First token is not held back")
+        gap_s = 0.5
+        _set_all_latencies(int(gap_s * 1000))
+        self.addCleanup(_set_all_latencies, 0)
+
+        direct = self._event_times(f"http://{DOCKER_HOST}:{MOCK_BACKEND_PORTS[1]}")
+        routed = self._event_times(NODES["node1"]["api"])
+        for name, times in (("mock, direct", direct), ("via Ranvier", routed)):
+            print(f"  {name:>12}: " + " ".join(f"{t:.2f}s" for t in times))
+
+        # Without this, a mock or client that buffers would hide the problem.
+        self.assertLess(direct[0], gap_s, "The mock itself did not stream")
+        self.assertGreater(direct[-1], 3 * gap_s, "The mock did not slow down")
+
+        self.assertEqual(len(routed), len(direct))
+        lags = [r - d for r, d in zip(routed, direct)]
+        self.assertLess(
+            lags[0], gap_s,
+            f"Ranvier held the first token back for {lags[0]:.2f}s "
+            f"(the whole reply took {routed[-1]:.2f}s)",
+        )
+        self.assertLess(
+            max(lags), gap_s, f"Ranvier held a later token back for {max(lags):.2f}s",
+        )
+        print(f"  PASSED (first token {lags[0]:.3f}s later, worst {max(lags):.3f}s)")
+
+    def _event_times(self, api_url: str) -> list:
+        """Send one request; return the seconds until each SSE event arrived."""
         start = time.monotonic()
         resp = _stream_request(
-            api_url,
-            [{"role": "user", "content": "slow chunk test"}],
-            extra_headers={"X-Mock-Latency-Ms": "200"},
-            timeout=REQUEST_TIMEOUT,
+            api_url, [{"role": "user", "content": "first token timing"}],
         )
-        header_time = time.monotonic() - start
         self.assertEqual(resp.status_code, 200)
-
-        self.assertLess(
-            header_time, headers_budget_s,
-            f"Response headers took {header_time:.3f}s (>{headers_budget_s}s "
-            "budget) — Ranvier is buffering instead of flushing headers "
-            "before the first chunk completes",
-        )
-
-        body_start = time.monotonic()
-        saw_done = False
-        for raw in resp.iter_lines():
-            if not raw:
-                continue
-            if raw.decode("utf-8") == "data: [DONE]":
-                saw_done = True
-                break
-        body_time = time.monotonic() - body_start
-
-        self.assertTrue(saw_done, "Expected [DONE] after streaming to completion")
-        print(
-            f"  PASSED (headers in {header_time:.3f}s, body in {body_time:.3f}s)"
-        )
+        return [time.monotonic() - start for line in resp.iter_lines() if line]
 
     # ------------------------------------------------------------------
     # test_06: >1 MB request body

@@ -316,6 +316,11 @@ runs both the wait (with no client stream, it stops at the first body bytes) and
 the stream. A failure after the first bytes can only be reported in the body, as
 `data: {"error": "..."}`.
 
+Seastar's chunked reply stream drops `flush()`, which would leave tokens in the
+connection's 8 KB buffer until it fills or the reply ends.
+`src/http_chunked_flush.cpp` fixes that at link time, so each flush below is sent
+to the client.
+
 Main read loop:
 
 ```
