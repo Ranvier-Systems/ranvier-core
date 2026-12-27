@@ -47,14 +47,16 @@ TEST_F(TokenizerWorkerConcurrencyTest, ConcurrentSubmitAndStatReads) {
     for (int r = 0; r < kNumReaders; ++r) {
         threads.emplace_back([&worker, &start_latch, &running, &reads_performed]() {
             start_latch.arrive_and_wait();
-            while (running.load(std::memory_order_relaxed)) {
+            // do-while: the producer can finish before this thread first runs,
+            // and the test expects at least one read.
+            do {
                 // These are lock-free atomic reads
                 [[maybe_unused]] auto processed = worker.jobs_processed();
                 [[maybe_unused]] auto dropped = worker.jobs_dropped();
                 [[maybe_unused]] auto full = worker.queue_full_count();
                 [[maybe_unused]] auto is_running = worker.is_running();
                 reads_performed.fetch_add(1, std::memory_order_relaxed);
-            }
+            } while (running.load(std::memory_order_relaxed));
         });
     }
 
