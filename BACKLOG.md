@@ -2,7 +2,7 @@
 
 > **Architectural Gap Analysis**
 > Generated: 2025-12-27 | Reorganized: 2026-03-22
-> Current State: 2.4.1 (CHANGELOG `[2.4.1]`); single maintainer. The citable GPU results are the October 2026 campaigns (README, `docs/benchmarks/benchmark-results-current.md`), not July 2026 (§25) or the 5-prefix figures.
+> Current State: 2.5.0 (CHANGELOG `[2.5.0]`); single maintainer. The citable GPU results are the October 2026 campaigns (README, `docs/benchmarks/benchmark-results-current.md`), not July 2026 (§25) or the 5-prefix figures.
 
 This document tracks **open** backlog items for Ranvier Core v1.0.
 Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
@@ -2519,8 +2519,8 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       hit the assertion, the new code did neither. `deadline_io_test` covers both on the real reactor,
       and `test_health_circuit_breaker.py::test_14` covers the 504. Both passed on `469650d`, the
       first also in the Sanitizer Tests run, which reported no memory errors.
-- [x] **[MEDIUM] Sending a reply to a client that has stopped reading had no timeout.** Fixed after
-      2.4.1. `stream_backend_response()` waits for `client_out->write()` with no deadline, so once a
+- [x] **[MEDIUM] Sending a reply to a client that has stopped reading had no timeout.** Fixed in
+      2.5.0. `stream_backend_response()` waits for `client_out->write()` with no deadline, so once a
       reply filled the socket buffers, a client that stayed connected without reading kept its
       concurrency slot and backend connection for good. Now a client that accepts no data at all for
       `client_stall_timeout_seconds` (60) is disconnected, and any progress starts the time again
@@ -2536,7 +2536,7 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       real reactor and through the HTTP server, and `test_streaming.py::test_08` through a whole node.
       Both passed on `c844d52`: with a 5 s limit the stalled client was dropped after 5.3 s, while a
       slow one got its whole 81 MB reply in 20 s.
-- [x] **[HIGH] HTTPS shared one credentials object between all cores.** Fixed after 2.4.1.
+- [x] **[HIGH] HTTPS shared one credentials object between all cores.** Fixed in 2.5.0.
       `Application` built the TLS credentials once, on shard 0, and every shard's listener kept the same
       `seastar::shared_ptr`, whose count is not atomic. Every HTTPS connection copies that pointer and
       the one inside it, so with two or more shards the counts could go wrong, and the credentials be
@@ -2549,9 +2549,9 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       wrapped in its own (`GNUTLS_E_PUSH_ERROR`). `classify_connection_error()` read only the outer
       one, so the disconnect was counted as a failure, and the request was missing from the
       attribution table and the usage ledger. It now looks inside.
-      `api_listener_test` covers both with real HTTP and HTTPS clients on two shards. **Checked on
-      2026-12-27** in a small harness, with Seastar's real TLS code and loopback sockets, but not its
-      reactor.
+      `api_listener_test` covers HTTPS on two shards, and the disconnect, with real clients on the real
+      reactor. It passed on `f04613b`, also in the Sanitizer Tests run, which reported no memory
+      errors. It does not reproduce the race itself.
 
 ---
 

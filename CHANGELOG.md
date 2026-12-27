@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-27
+
+Ranvier now drops clients that stop reading their reply, and two problems with HTTPS on the API port
+are fixed. All three date from 2.0.0 or earlier. **Recommended for everyone who has `tls.enabled` on
+with more than one core.**
+
+### Upgrade notes
+
+**From 2.4.x there is no configuration to change.** Routing, the gossip and SQLite formats and the
+error responses are the same. Check these:
+
+- **Clients that pause:** a client that accepts no data for 60 seconds while part of its reply is
+  waiting is now disconnected. If yours pause for longer, raise `client_stall_timeout_seconds`, or
+  set it to 0 for the old behaviour.
+- **Helm with `--reuse-values`:** that option leaves out settings that are new in the chart, and
+  Ranvier does not start with the empty value it gets for this one. Use
+  `--reset-then-reuse-values` (Helm 3.14 or later), or pass your values file with `-f`.
+- **HTTPS metrics:** disconnected clients used to be counted in `ranvier_http_requests_failed`, so
+  that number can go down. Those requests now appear in the per-key failure counts, and in the
+  attribution table and the usage ledger if you have them on.
+
+From 2.3.x or older, read the 2.4.0 upgrade notes too.
+
 ### Added
 
 - `timeouts.client_stall_timeout_seconds` (`RANVIER_CLIENT_STALL_TIMEOUT`, Helm
@@ -25,6 +48,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reproduced outside Ranvier; there is no report of it. Plain HTTP was not affected. BACKLOG §31.
 - **An HTTPS client that disconnects during a reply is recognised as such.** It could be counted as a
   failed request, and be missing from the request attribution and the usage ledger. BACKLOG §31.
+
+### Measurement status
+
+- **Not re-run on GPU hardware.** The note in 2.4.0 about the published time-to-first-token figures
+  still applies.
+- **Checked in CI on the merged code:** the new HTTPS tests run a server on two cores, also under the
+  address and undefined-behaviour sanitizers. The CI benchmark, which uses plain HTTP, was unchanged:
+  P50 4 ms, P99 16 ms.
 
 ## [2.4.1] - 2026-12-27
 
