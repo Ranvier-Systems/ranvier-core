@@ -6,6 +6,7 @@
 //
 // Like deadline_io_test this boots the reactor from its own main() and asserts on
 // what the run recorded. `--smp 1` keeps the listener and the clients on one shard.
+// api_listener_test covers the same through the HTTP server, with and without TLS.
 
 #include "client_stall_timeout.hpp"
 
@@ -18,8 +19,6 @@
 #include <seastar/core/seastar.hh>
 #include <seastar/core/sleep.hh>
 #include <seastar/core/when_all.hh>
-#include <seastar/http/function_handlers.hh>
-#include <seastar/http/httpd.hh>
 #include <seastar/net/api.hh>
 
 #include <sys/socket.h>
@@ -27,7 +26,6 @@
 #include <cerrno>
 #include <chrono>
 #include <iostream>
-#include <memory>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -53,10 +51,6 @@ struct Observed {
     Steady::duration slow_took{};
 
     std::string idle_received;
-
-    int http_stalled_error = 0;
-    int http_replies_ended = 0;
-    size_t http_received = 0;
 };
 Observed g_obs;
 
@@ -124,7 +118,7 @@ seastar::future<> client_that_never_reads() {
 }
 
 // Reads until the other side closes, with a break after every `bytes_per_break`
-// bytes (0 = none). Returns how much arrived.
+// bytes. Returns how much arrived.
 seastar::future<size_t> read_all(seastar::connected_socket* socket, size_t bytes_per_break) {
     auto in = socket->input();
     size_t total = 0;
@@ -135,7 +129,7 @@ seastar::future<size_t> read_all(seastar::connected_socket* socket, size_t bytes
             break;
         }
         total += buf.size();
-        if (bytes_per_break != 0 && total >= next_break) {
+        if (total >= next_break) {
             next_break += bytes_per_break;
             co_await seastar::sleep(50ms);
         }
@@ -171,62 +165,10 @@ seastar::future<> idle_client() {
     co_await in.close();
 }
 
-// The body of every reply of the HTTP server below.
-seastar::future<> write_large_body(seastar::output_stream<char> out) {
-    const int error = co_await send_reply(&out, kLargeReply);
-    ++g_obs.http_replies_ended;
-    if (error != 0) {
-        g_obs.http_stalled_error = error;
-    }
-}
-
-seastar::future<> send_request(seastar::connected_socket* client) {
-    auto out = client->output();
-    co_await out.write("GET /large HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
-    co_await out.flush();
-    co_await out.close();
-}
-
-seastar::future<> through_the_http_server() {
-    seastar::httpd::http_server_control server;
-    co_await server.start("client_stall_test");
-    co_await server.set_routes([](seastar::httpd::routes& routes) {
-        routes.add(
-            seastar::httpd::operation_type::GET, seastar::httpd::url("/large"),
-            new seastar::httpd::function_handler(
-                seastar::httpd::future_handler_function(
-                    [](std::unique_ptr<seastar::http::request>,
-                       std::unique_ptr<seastar::http::reply> reply) {
-                        reply->write_body("txt", [](seastar::output_stream<char>&& out) {
-                            return write_large_body(std::move(out));
-                        });
-                        return seastar::make_ready_future<std::unique_ptr<seastar::http::reply>>(
-                            std::move(reply));
-                    }),
-                "txt"));
-    });
-    co_await ranvier::listen_and_drop_stalled_clients(
-        server, seastar::socket_address(seastar::ipv4_addr("127.0.0.1", 0)), nullptr, kLimit);
-    const auto address = seastar::httpd::http_server_tester::listeners(
-        server.server().local()).at(0).local_address();
-
-    auto stalled = co_await seastar::connect(address);
-    set_small_buffer(&stalled, SO_RCVBUF);
-    co_await send_request(&stalled);
-    for (int i = 0; i < 100 && g_obs.http_replies_ended == 0; ++i) {
-        co_await seastar::sleep(50ms);
-    }
-
-    auto reading = co_await seastar::connect(address);
-    co_await send_request(&reading);
-    g_obs.http_received = co_await read_all(&reading, 0);
-    co_await server.stop();
-}
-
 seastar::future<> run_all() {
     co_await seastar::when_all_succeed(
-        client_that_never_reads(), client_that_reads_slowly(), idle_client(),
-        through_the_http_server()).discard_result();
+        client_that_never_reads(), client_that_reads_slowly(), idle_client())
+        .discard_result();
     g_obs.finished = true;
 }
 
@@ -251,21 +193,13 @@ TEST(ClientStallTimeout, IdleClientIsKept) {
     EXPECT_EQ(g_obs.idle_received, "onetwo");
 }
 
-TEST(ClientStallTimeout, WorksThroughTheHttpServer) {
-    ASSERT_TRUE(g_obs.finished) << "the reactor run did not complete";
-    EXPECT_EQ(g_obs.http_stalled_error, EPIPE);
-    EXPECT_EQ(g_obs.http_replies_ended, 2);
-    EXPECT_GE(g_obs.http_received, kLargeReply) << "a client that reads must get the whole reply";
-}
-
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
 
     // gtest_discover_tests lists the cases at build time: no reactor for that.
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] != nullptr && std::string(argv[i]) == "--gtest_list_tests") {
-            return RUN_ALL_TESTS();
-        }
+    // InitGoogleTest() has already taken the flag out of argv.
+    if (GTEST_FLAG_GET(list_tests)) {
+        return RUN_ALL_TESTS();
     }
 
     seastar::app_template::seastar_options opts;

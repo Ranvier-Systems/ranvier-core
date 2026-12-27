@@ -206,10 +206,9 @@ int main(int argc, char** argv) {
     // build time to enumerate cases. Avoid bringing the reactor up in that
     // mode — listing should be cheap and must not require the per-shard
     // memory/cpu the reactor wants.
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] != nullptr && std::string(argv[i]) == "--gtest_list_tests") {
-            return RUN_ALL_TESTS();
-        }
+    // InitGoogleTest() has already taken the flag out of argv.
+    if (GTEST_FLAG_GET(list_tests)) {
+        return RUN_ALL_TESTS();
     }
 
     // Drive the Seastar reactor with a fixed minimal config so the test does

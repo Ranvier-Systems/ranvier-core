@@ -2,7 +2,7 @@
 
 #include "application.hpp"
 #include "admission_policy.hpp"
-#include "client_stall_timeout.hpp"
+#include "api_listener.hpp"
 #include "config_loader_async.hpp"
 #include "dashboard_resource.hpp"
 #include "gossip_service.hpp"
@@ -1039,13 +1039,14 @@ seastar::future<> Application::setup_tls() {
         return seastar::make_exception_future<>(std::runtime_error("TLS configuration incomplete"));
     }
 
-    auto creds_builder = seastar::make_shared<seastar::tls::credentials_builder>();
-    return creds_builder->set_x509_key_file(
+    _tls_builder.emplace();
+    return _tls_builder->set_x509_key_file(
         _config.tls.cert_path,
         _config.tls.key_path,
         seastar::tls::x509_crt_format::PEM
-    ).then([this, creds_builder] {
-        _tls_creds = creds_builder->build_server_credentials();
+    ).then([this] {
+        // Only to fail here, and not while listening, if the files are unusable.
+        (void)_tls_builder->build_server_credentials();
         log_main.info("TLS credentials loaded successfully");
     }).handle_exception([](auto ep) {
         log_main.error("Failed to load TLS credentials");
@@ -1573,14 +1574,9 @@ seastar::future<> Application::start_servers() {
 
     auto api_addr = seastar::socket_address(
         seastar::ipv4_addr(_config.server.bind_address, _config.server.api_port));
-    if (_config.timeouts.client_stall_timeout.count() > 0) {
-        co_await listen_and_drop_stalled_clients(
-            *_api_server, api_addr, _tls_creds, _config.timeouts.client_stall_timeout);
-    } else if (_tls_creds) {
-        co_await _api_server->listen(api_addr, _tls_creds);
-    } else {
-        co_await _api_server->listen(api_addr);
-    }
+    co_await listen_on_every_shard(
+        *_api_server, api_addr, _tls_builder ? &*_tls_builder : nullptr,
+        _config.timeouts.client_stall_timeout);
 
     auto protocol = _config.tls.enabled ? "https" : "http";
     log_main.info("Ranvier listening on {}://{}:{}",

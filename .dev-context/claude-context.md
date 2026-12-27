@@ -101,7 +101,8 @@ src/
   # HTTP Layer
   http_controller.{hpp,cpp}   # Sharded request handler, proxy, SSE streaming, backpressure
   http_chunked_flush.cpp      # Link-time fix: Seastar's chunked reply sink drops flush()
-  client_stall_timeout.{hpp,cpp}  # API-port listener that drops clients which stop reading (not TCP_USER_TIMEOUT)
+  api_listener.{hpp,cpp}      # Listens on the API port on every shard; each builds its own TLS credentials
+  client_stall_timeout.{hpp,cpp}  # Listener wrapper that drops clients which stop reading (not TCP_USER_TIMEOUT)
   connection_pool.hpp         # LRU + TTL connection management (templated on ClosePolicy)
   circuit_breaker.hpp         # Per-backend state machine (CLOSED/OPEN/HALF_OPEN; templated Clock)
   proxy_retry_policy.hpp      # Pure retry / backoff / fallback logic (no Seastar deps)

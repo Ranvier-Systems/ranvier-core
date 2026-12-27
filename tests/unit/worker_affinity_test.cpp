@@ -262,11 +262,9 @@ int main(int argc, char** argv) {
     // build time to enumerate cases. Avoid bringing the reactor up in that
     // mode — listing should be cheap and must not require per-shard
     // memory/cpu.
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] != nullptr &&
-            std::string(argv[i]) == "--gtest_list_tests") {
-            return RUN_ALL_TESTS();
-        }
+    // InitGoogleTest() has already taken the flag out of argv.
+    if (GTEST_FLAG_GET(list_tests)) {
+        return RUN_ALL_TESTS();
     }
 
 #if RANVIER_WA_TEST_ENABLED

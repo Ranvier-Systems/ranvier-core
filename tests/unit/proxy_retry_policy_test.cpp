@@ -69,6 +69,34 @@ TEST_F(ConnectionErrorClassificationTest, OtherSystemErrorReturnsNone) {
     }
 }
 
+// What Seastar's TLS sockets throw when the client is gone: GnuTLS's own error (-53,
+// GNUTLS_E_PUSH_ERROR), with the socket's error inside.
+TEST_F(ConnectionErrorClassificationTest, ErrorInsideATlsErrorIsFound) {
+    for (auto [socket_error, expected] : {
+             std::pair{std::errc::broken_pipe, ConnectionErrorType::BROKEN_PIPE},
+             std::pair{std::errc::connection_reset, ConnectionErrorType::CONNECTION_RESET},
+             std::pair{std::errc::permission_denied, ConnectionErrorType::NONE}}) {
+        try {
+            try {
+                throw std::system_error(std::make_error_code(socket_error));
+            } catch (...) {
+                std::throw_with_nested(std::system_error(-53, std::generic_category()));
+            }
+        } catch (...) {
+            EXPECT_EQ(classify_connection_error(std::current_exception()), expected);
+        }
+    }
+}
+
+TEST_F(ConnectionErrorClassificationTest, NestedErrorWithNothingInsideReturnsNone) {
+    try {
+        std::throw_with_nested(std::system_error(-53, std::generic_category()));
+    } catch (...) {
+        EXPECT_EQ(classify_connection_error(std::current_exception()),
+                  ConnectionErrorType::NONE);
+    }
+}
+
 TEST_F(ConnectionErrorClassificationTest, NonSystemErrorReturnsNone) {
     try {
         throw std::runtime_error("something else");

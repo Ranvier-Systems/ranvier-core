@@ -13,14 +13,12 @@
 
 #include "logging.hpp"
 
+#include <seastar/core/future.hh>
 #include <seastar/core/iostream.hh>
 #include <seastar/core/lowres_clock.hh>
-#include <seastar/core/seastar.hh>
-#include <seastar/core/sharded.hh>
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/core/timer.hh>
 #include <seastar/net/stack.hh>
-#include <seastar/net/tls.hh>
 
 #include <linux/tcp.h>  // not <netinet/tcp.h>: its tcp_info lacks tcpi_bytes_acked
 #include <netinet/in.h>
@@ -189,28 +187,6 @@ seastar::server_socket drop_stalled_clients(
     seastar::server_socket listener, std::chrono::milliseconds limit) {
     return seastar::server_socket(
         std::make_unique<StallCheckingListener>(std::move(listener), limit));
-}
-
-seastar::future<> listen_and_drop_stalled_clients(
-    seastar::httpd::http_server_control& server,
-    seastar::socket_address addr,
-    seastar::httpd::http_server::server_credentials_ptr credentials,
-    std::chrono::milliseconds limit) {
-    // What http_server::listen() does, with our listener in between. The server takes
-    // a ready-made listener only through the accessor its own tests use.
-    return server.server().invoke_on_all(
-        [addr, credentials, limit](seastar::httpd::http_server& shard_server) {
-            seastar::listen_options options;
-            options.reuse_address = true;
-            auto listener = drop_stalled_clients(seastar::listen(addr, options), limit);
-            if (credentials) {
-                listener = seastar::tls::listen(credentials, std::move(listener));
-            }
-            auto& listeners = seastar::httpd::http_server_tester::listeners(shard_server);
-            listeners.push_back(std::move(listener));
-            return shard_server.do_accepts(
-                static_cast<int>(listeners.size()) - 1, credentials != nullptr);
-        });
 }
 
 }  // namespace ranvier

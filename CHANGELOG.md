@@ -19,6 +19,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   closes the connection once the client has accepted no data at all for 60 seconds while part of the
   reply was waiting. A slow client that keeps reading is not affected, and neither is an idle one.
   BACKLOG §31.
+- **HTTPS no longer shares its credentials between cores.** All cores used one object in a way that is
+  only safe on a single core. With HTTPS on two or more cores it could be freed while in use and
+  crash Ranvier, more likely the more connections were opened. This was found by reading the code and
+  reproduced outside Ranvier; there is no report of it. Plain HTTP was not affected. BACKLOG §31.
+- **An HTTPS client that disconnects during a reply is recognised as such.** It could be counted as a
+  failed request, and be missing from the request attribution and the usage ledger. BACKLOG §31.
 
 ## [2.4.1] - 2026-12-27
 
