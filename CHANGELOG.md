@@ -6,16 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [2.4.0] - 2026-12-27
+
+Streaming and error-status release. Streamed tokens now reach the client as the backend sends them,
+instead of in batches of about 8 KB. A request that fails now gets an HTTP error status, instead of
+a 200 with the error in the body. Both change what clients see, so read the upgrade notes. Routing
+is unchanged.
+
+### Upgrade notes
+
+**From 2.3.x there is no configuration to change.** No config key was added, renamed or removed, no
+routing default changed, and the gossip and SQLite formats are the same. Check the clients that call
+Ranvier, and anything that watches its responses:
+
+- **Reading errors:** a failed request now gets a plain JSON body, `{"error": "..."}`, also when it
+  asked for streaming. It is no longer a `data:` event in the stream. The exception is a backend
+  that fails after its first tokens were sent: that error is still reported in the body, because the
+  200 has already gone out.
+- **Retries:** clients that retry on 5xx, as the OpenAI SDKs do by default, will now retry these
+  failures. After a 502 or 504 the backend may still be working on the first attempt, so an
+  overloaded backend can get extra load.
+- **Alerts and load balancers:** failures that used to count as successes now show up as 4xx and
+  5xx. A higher error rate after the upgrade can be the same failures, now visible.
+- **Network:** each token is now its own network send, so expect more packets and system calls per
+  reply.
+
+From 2.2.0, read the 2.3.0 upgrade notes too. From 2.1.0, also read the 2.2.0 ones: five routing
+defaults changed there.
+
 ### Fixed
 
 - **Streamed tokens now reach the client as the backend sends them.** They used to wait until about
   8 KB had built up or the reply ended, so a short reply arrived all at once. The first token of a
   long reply was late by the time the backend took to generate those 8 KB. Seastar was dropping the
-  proxy's flushes. BACKLOG §31.
-  - Time-to-first-token figures measured through earlier versions include that wait.
-  - Each token is now its own network send, so expect more packets and system calls per reply.
-  - A client that disconnects is now noticed after about one token instead of 8 KB, which frees the
-    backend sooner.
+  proxy's flushes. A client that disconnects is also noticed sooner, after about one token instead
+  of 8 KB, which frees the backend. BACKLOG §31.
 - **Failed requests now get an HTTP error status instead of 200.** The proxy used to answer 200 and
   put the error in the body. BACKLOG §31.
 
@@ -29,20 +56,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   | Tokenizer not loaded | 500 |
 
   The 503s carry a `Retry-After` header (`backpressure.retry_after_seconds`, default 1).
-
-  **What to check in your clients:**
-  - These errors are now a plain JSON body, `{"error": "..."}`, also for streaming requests. They
-    are no longer a `data:` event in the stream.
-  - Clients that retry on 5xx, as the OpenAI SDKs do by default, will now retry these. After a 502 or
-    504 the backend may still be working on the first attempt, so an overloaded backend can get extra
-    load.
-  - A backend that fails after its first tokens were sent is still reported in the body, because the
-    200 has already gone out.
 - **A backend response with `Content-Length: 0` no longer waits for the read timeout.** It used to be
   treated as a body of unknown length.
 - **Active-request gauges no longer drift.** `ranvier_active_proxy_requests` stayed one too high after
   each request rejected by the priority queue or an admission policy. With priority tiers off,
   `ranvier_proxy_active_by_priority` was decremented without having been incremented.
+
+### Changed
+
+- CI's integration run includes the streaming suite, which now times when each token arrives, and
+  the circuit breaker suite, repaired and extended with the error statuses above.
+
+### Known issues
+
+- Sending a request to a backend that has stopped reading has no timeout, so a large request can
+  wait indefinitely and keep its concurrency slot. Not new in this release. Found by reading the
+  code; not seen in practice. BACKLOG §31.
+
+### Measurement status
+
+- **Not re-run on GPU hardware.** Every time-to-first-token figure published so far was measured
+  through earlier versions, so it includes the time to generate about 8 KB of events (roughly 30
+  tokens). Both arms of each comparison had the same delay, but the absolute values are too high and
+  the percentages will change when re-measured.
+- **Checked in CI on the merged code:** with a mock backend sending a token every 0.5 s, each token
+  arrived through Ranvier within 0.001 s of a direct request.
+- **Cost of sending each token separately:** the CI benchmark's P99 was 15 ms, inside the 8–30 ms
+  range of the 39 runs before it. Its replies are only a few tokens long, so the cost on long
+  replies is not measured.
 
 ## [2.3.1] - 2026-12-26
 

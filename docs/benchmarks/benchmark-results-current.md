@@ -5,6 +5,11 @@ must be stamped with the commit it was measured at and its run manifest (workloa
 routing config). When a default changes, prior entries move to
 [history/benchmark-history-8xA100.md](history/benchmark-history-8xA100.md).
 
+> **Every TTFT figure on this page was measured before 2.4.0 and includes a delay that 2.4.0 removes.**
+> Streamed tokens were held back until about 8 KB had built up (roughly 30 tokens). Both arms had the
+> same delay, but the absolute times are too high and the percentages will change when re-measured.
+> BACKLOG §31.
+
 ## Current defaults (the workload these numbers must be measured under)
 
 | Axis | Current default | Source of truth |

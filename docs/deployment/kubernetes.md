@@ -375,7 +375,7 @@ replicaCount: 3
 
 image:
   repository: ghcr.io/ranvier-systems/ranvier
-  tag: "2.3.1"
+  tag: "2.4.0"
 
 resources:
   requests:
