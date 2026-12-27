@@ -2,7 +2,7 @@
 
 > **Architectural Gap Analysis**
 > Generated: 2025-12-27 | Reorganized: 2026-03-22
-> Current State: 2.3.1 (CHANGELOG `[2.3.1]`); single maintainer. The citable GPU results are the October 2026 campaigns (README, `docs/benchmarks/benchmark-results-current.md`), not July 2026 (§25) or the 5-prefix figures.
+> Current State: 2.4.0 (CHANGELOG `[2.4.0]`); single maintainer. The citable GPU results are the October 2026 campaigns (README, `docs/benchmarks/benchmark-results-current.md`), not July 2026 (§25) or the 5-prefix figures.
 
 This document tracks **open** backlog items for Ranvier Core v1.0.
 Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
@@ -2483,7 +2483,7 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       attempt fails: 503 if it could not connect, 502 for a lost or unreadable response, 504 for a
       timeout, otherwise the backend's status. It waits for body bytes because vLLM sends its 200
       headers before the first token. Failures later in the stream still arrive in the body.
-- [ ] **[HIGH] Streamed tokens were held back until about 8 KB had built up.** Confirmed on
+- [x] **[HIGH] Streamed tokens were held back until about 8 KB had built up.** Confirmed on
       2026-12-27: with the mock sending a token every 0.5 s, all of a 2 s reply reached the client at
       2.01 s (`test_streaming.py::test_05`). Seastar's chunked sink (`http_chunked_data_sink_impl`,
       pinned `837ecedb`, and still so on master) does not pass `flush()` on to the connection's 8 KB
@@ -2491,13 +2491,16 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       for the sink's own 32 KB buffer instead. Fixed in
       `src/http_chunked_flush.cpp` with the linker option `--wrap`, because a patch to Seastar would
       need every base image rebuilt first. `test_streaming.py` is now in the default CI set.
-      **Gate:** test_05 green in an Integration run built from the branch, and the benchmark checked,
-      because each token is now its own send.
+      **Checked on `9b1d1b7`, 2026-12-27:** test_05 passed in the Integration run (each token within
+      0.001 s of a direct request). The CI benchmark read P50 5 ms and P99 15 ms; the 39 runs before it
+      have medians of 5 and 20 ms and a P99 range of 8–30 ms, so it shows no slowdown but could not
+      show a small one. Its replies are a few tokens long, so the cost of a send per token on long
+      replies still needs measuring, together with the next item.
 - [ ] **[HIGH] Re-measure the published TTFT figures.** All of them were taken through the buffered
       path, so each includes the time to generate about 8 KB of events (roughly 30 tokens). Every arm
       ran through Ranvier, so the comparisons had the same handicap, but the absolute values are too
-      high and the percentages will change. Needs the GPU rig. Until then, treat the README's TTFT
-      rows as measured with this bug.
+      high and the percentages will change. Needs the GPU rig. Include long replies, to measure what a
+      send per token costs. The README and `benchmark-results-current.md` carry a note until then.
 - [ ] **[LOW] Offer the flush fix to Seastar.** One line in `http_chunked_data_sink_impl`:
       `future<> flush() override { return _out.flush(); }`. Then drop `src/http_chunked_flush.cpp` at
       the next Seastar bump.
