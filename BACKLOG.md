@@ -2,7 +2,7 @@
 
 > **Architectural Gap Analysis**
 > Generated: 2025-12-27 | Reorganized: 2026-03-22
-> Current State: 2.4.0 (CHANGELOG `[2.4.0]`); single maintainer. The citable GPU results are the October 2026 campaigns (README, `docs/benchmarks/benchmark-results-current.md`), not July 2026 (§25) or the 5-prefix figures.
+> Current State: 2.4.1 (CHANGELOG `[2.4.1]`); single maintainer. The citable GPU results are the October 2026 campaigns (README, `docs/benchmarks/benchmark-results-current.md`), not July 2026 (§25) or the 5-prefix figures.
 
 This document tracks **open** backlog items for Ranvier Core v1.0.
 Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
@@ -2504,8 +2504,8 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
 - [ ] **[LOW] Offer the flush fix to Seastar.** One line in `http_chunked_data_sink_impl`:
       `future<> flush() override { return _out.flush(); }`. Then drop `src/http_chunked_flush.cpp` at
       the next Seastar bump.
-- [x] **[MEDIUM] Sending a request to a backend that has stopped reading had no timeout.** Fixed after
-      2.4.0. `send_backend_request()` checked the deadline only before it wrote, so a request larger
+- [x] **[MEDIUM] Sending a request to a backend that has stopped reading had no timeout.** Fixed in
+      2.4.1. `send_backend_request()` checked the deadline only before it wrote, so a request larger
       than the socket buffers could wait indefinitely and keep its concurrency slot. It now sends with
       `write_with_deadline()` (`src/deadline_io.hpp`), up to the request's own deadline
       (`request_timeout_seconds`), and answers 504. That timeout is recorded like one while waiting
@@ -2517,7 +2517,8 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       **Checked on 2026-12-27** in a small harness, with the two source files, Seastar's stream code
       and real loopback sockets, but not Seastar's reactor: the old code never finished the send and
       hit the assertion, the new code did neither. `deadline_io_test` covers both on the real reactor,
-      and `test_health_circuit_breaker.py::test_14` covers the 504.
+      and `test_health_circuit_breaker.py::test_14` covers the 504. Both passed on `469650d`, the
+      first also in the Sanitizer Tests run, which reported no memory errors.
 - [ ] **[MEDIUM] Sending a reply to a client that has stopped reading has no timeout.** Found by
       reading, while fixing the item above. `stream_backend_response()` waits for
       `client_out->write()` with no deadline, so once a reply fills the socket buffers, a client that

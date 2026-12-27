@@ -6,15 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-27
+
+Two fixes for backends that accept a request and then stop reading it. Both problems date from 2.0.0
+or earlier. From 2.4.0 there is nothing to change. From 2.3.x or older, read the 2.4.0 upgrade notes
+too.
+
 ### Fixed
 
 - **A large request to a backend that has stopped reading now times out.** Ranvier only checked the
   time before it started sending, so a request bigger than the socket buffers could wait forever and
-  keep its concurrency slot. It now gives up at `request_timeout_seconds` and answers 504, and the
-  timeout counts against the backend's circuit breaker.
+  keep its concurrency slot. It now gives up at `request_timeout_seconds` (300 by default) and answers
+  504, and the timeout counts against the backend's circuit breaker. BACKLOG §31.
 - **A failed backend connection is now closed before it is discarded.** If the last part of a small
   request was still waiting to be sent, discarding the connection stopped the whole process. That
-  needs a full socket buffer at that moment, and was not seen in practice.
+  needs a full socket buffer at that moment, and was not seen in practice. BACKLOG §31.
 
 ## [2.4.0] - 2026-12-27
 
