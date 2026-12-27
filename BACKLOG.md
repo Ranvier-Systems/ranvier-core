@@ -2533,8 +2533,9 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       grown to 6 MB. A client that reads even less looks stalled.
       **Checked on 2026-12-27** in a small harness, with this source file, Seastar's stream code and
       real loopback sockets, but not Seastar's reactor. `client_stall_timeout_test` covers it on the
-      real reactor and through the HTTP server, and `test_streaming.py::test_08` through a whole node;
-      neither has run yet.
+      real reactor and through the HTTP server, and `test_streaming.py::test_08` through a whole node.
+      Both passed on `c844d52`: with a 5 s limit the stalled client was dropped after 5.3 s, while a
+      slow one got its whole 81 MB reply in 20 s.
 - [ ] **[MEDIUM] HTTPS shares one credentials object between all cores.** Found by reading, while
       fixing the item above; not reproduced. `Application` builds `_tls_creds` once, on shard 0, and
       every shard's listener keeps the same `seastar::shared_ptr`, whose count is not atomic. Seastar

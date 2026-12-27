@@ -134,7 +134,7 @@ def _stream_request(
 def _read_vm_rss_kb() -> int:
     """Return the current process's RSS in KB from /proc/self/status.
 
-    Falls back to ``getrusage(RUSAGE_SELF).ru_maxrss`` (which is KB on Linux)
+    Falls back to the peak RSS, ``ru_maxrss`` (KB on Linux, bytes on macOS),
     if /proc isn't available.
     """
     try:
@@ -145,7 +145,8 @@ def _read_vm_rss_kb() -> int:
                     return int(line.split()[1])
     except OSError:
         pass
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak // 1024 if sys.platform == "darwin" else peak
 
 
 class StreamingTest(ClusterTestCase):
