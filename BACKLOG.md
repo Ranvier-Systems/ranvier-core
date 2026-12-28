@@ -2552,6 +2552,22 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       `api_listener_test` covers HTTPS on two shards, and the disconnect, with real clients on the real
       reactor. It passed on `f04613b`, also in the Sanitizer Tests run, which reported no memory
       errors. It does not reproduce the race itself.
+- [x] **[HIGH] A conversation with a short system prompt was never remembered.** Fixed after 2.5.0.
+      Found through `test_prefix_routing.py::test_02`, which failed once on 2026-12-27. The detected
+      system prompt was the routing key from 4 tokens up (`min_prefix_boundary_tokens`), but
+      `RadixTree::insert()` stores nothing below `block_alignment` (16). So with a system prompt of 4
+      to 15 tokens, every turn was a cache miss and was placed as a new prompt: by hash before 2.2.0
+      (all conversations with that prompt got the same backend), by least remembered traffic since
+      (the backend can change between turns). `routing_key_length()` (`src/parse_utils.hpp`) now
+      ignores a boundary shorter than one block. Lookup and both learn paths use it.
+      **Why the tests missed it:** the prompts in `test_02`, 05, 07 and 08 were 11–13 tokens, so
+      their routes were never stored, and they passed because repeated placement usually picked the
+      same backend. They now use longer prompts and check the cache-hit counter, 05 and 08 on the
+      other nodes too. `test_09` covers the short system prompt.
+      **Checked on 2026-12-28** in a simulation with the real route tree and boundary detection, two
+      backends and other traffic: 758 of 1,400 follow-up turns changed backend before, none after.
+      `router_service_test` passes when linked without Seastar's reactor, and its new tests fail
+      on the old code. The changed integration tests have not run yet.
 
 ---
 

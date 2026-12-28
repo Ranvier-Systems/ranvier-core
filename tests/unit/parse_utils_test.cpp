@@ -654,3 +654,32 @@ TEST(Base64Decode, BinaryRoundTrip) {
     EXPECT_EQ(static_cast<unsigned char>((*r)[2]), 0x02);
     EXPECT_EQ(static_cast<unsigned char>((*r)[3]), 0xFF);
 }
+
+// =============================================================================
+// routing_key_length
+// =============================================================================
+
+TEST(RoutingKeyLength, UsesASharedPrefixOfAtLeastOneBlock) {
+    EXPECT_EQ(ranvier::routing_key_length(500, 16, 128, 16), 16u);
+    EXPECT_EQ(ranvier::routing_key_length(500, 25, 128, 16), 25u);
+    EXPECT_EQ(ranvier::routing_key_length(500, 300, 128, 16), 300u);  // not capped
+    EXPECT_EQ(ranvier::routing_key_length(40, 40, 128, 16), 40u);
+}
+
+TEST(RoutingKeyLength, IgnoresASharedPrefixShorterThanOneBlock) {
+    // The route tree stores whole blocks, so these could never be remembered.
+    for (size_t boundary : {1u, 4u, 6u, 15u}) {
+        EXPECT_EQ(ranvier::routing_key_length(500, boundary, 128, 16), 128u) << boundary;
+        EXPECT_EQ(ranvier::routing_key_length(40, boundary, 128, 16), 40u) << boundary;
+    }
+    EXPECT_EQ(ranvier::routing_key_length(500, 6, 128, 4), 6u);  // smaller blocks
+    EXPECT_EQ(ranvier::routing_key_length(500, 1, 128, 1), 1u);
+}
+
+TEST(RoutingKeyLength, FallsBackWithoutAUsableSharedPrefix) {
+    EXPECT_EQ(ranvier::routing_key_length(500, 0, 128, 16), 128u);
+    EXPECT_EQ(ranvier::routing_key_length(40, 0, 128, 16), 40u);
+    EXPECT_EQ(ranvier::routing_key_length(40, 41, 128, 16), 40u);  // longer than the request
+    EXPECT_EQ(ranvier::routing_key_length(0, 0, 128, 16), 0u);
+    EXPECT_EQ(ranvier::routing_key_length(500, 0, 128, 1), 128u);
+}

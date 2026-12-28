@@ -57,13 +57,10 @@ def get_cache_metrics(metrics_url: str) -> Dict[str, float]:
     look up the full names emitted by ``router_service.cpp`` /
     ``metrics_service.hpp``:
 
-    * ``seastar_ranvier_radix_tree_lookup_hits_total`` — ART lookups that
-      found a cached route for the incoming prefix.
-    * ``seastar_ranvier_radix_tree_lookup_misses_total`` — ART lookups that
-      had to learn a new route.
     * ``seastar_ranvier_router_cache_hits`` /
-      ``seastar_ranvier_router_cache_misses`` — router-level counters used
-      by the hot path.
+      ``seastar_ranvier_router_cache_misses`` — requests that did / did not
+      follow a remembered route.  (The ``radix_tree_lookup_*`` counters stay at
+      0 here: proxied requests do not use the lookup that counts them.)
     * ``seastar_ranvier_cache_hit_ratio`` — gauge (0.0–1.0) from
       ``metrics_service.hpp``.
 
@@ -73,12 +70,6 @@ def get_cache_metrics(metrics_url: str) -> Dict[str, float]:
     metrics = get_all_metrics(metrics_url)
 
     return {
-        "radix_tree_lookup_hits": sum(
-            metrics.get("seastar_ranvier_radix_tree_lookup_hits_total", [0])
-        ),
-        "radix_tree_lookup_misses": sum(
-            metrics.get("seastar_ranvier_radix_tree_lookup_misses_total", [0])
-        ),
         "router_cache_hits": sum(
             metrics.get("seastar_ranvier_router_cache_hits", [0])
         ),
@@ -130,9 +121,17 @@ DIFFERENT_PREFIX_PROMPTS = [
 
 
 def generate_unique_prompt(seed: int) -> List[Dict[str, str]]:
-    """Generate a unique prompt for testing route learning."""
+    """Generate a unique prompt for testing route learning.
+
+    The system prompt is over 32 tokens long, so its route covers two 16-token
+    blocks.  test_09 covers system prompts too short to have a route.
+    """
     return [
-        {"role": "system", "content": f"Unique system prompt number {seed} for testing prefix routing."},
+        {"role": "system", "content": (
+            f"Unique system prompt number {seed} for testing prefix routing. "
+            "It is longer than two blocks of 16 tokens, so that Ranvier can remember "
+            "which backend it was sent to and send it there again."
+        )},
         {"role": "user", "content": f"This is test query {seed}. Please respond with your backend ID."}
     ]
 
@@ -204,50 +203,47 @@ class PrefixRoutingTest(ClusterTestCase):
         # Use a unique prompt to ensure we're testing fresh route learning
         unique_prompt = generate_unique_prompt(seed=int(time.time() * 1000) % 10000)
 
-        # Get initial cache metrics
-        initial_metrics = get_cache_metrics(metrics_url)
-        initial_hits = initial_metrics.get("radix_tree_lookup_hits", 0)
-        initial_misses = initial_metrics.get("radix_tree_lookup_misses", 0)
-        print(f"  Initial: hits={initial_hits}, misses={initial_misses}")
+        initial = get_cache_metrics(metrics_url)
+        print(f"  Initial: {initial}")
 
         # First request - should be cache miss, route will be learned
         print("  Sending first request (expect cache miss)...")
         status1, response1, headers1 = send_chat_request(api_url, unique_prompt)
         self.assertEqual(status1, 200, f"First request failed: {response1}")
         backend1 = extract_backend_id(response1, headers1)
-        self.assertIsNotNone(backend1, f"Could not extract backend ID from first request")
+        self.assertIsNotNone(backend1, "Could not extract backend ID from first request")
         print(f"  First request: routed to backend {backend1}")
 
-        # Small delay for metrics to update
+        # The route is stored about 20 ms after the request (route_batch_flush_interval)
         time.sleep(0.5)
 
-        # Check metrics after first request
-        mid_metrics = get_cache_metrics(metrics_url)
-        mid_misses = mid_metrics.get("radix_tree_lookup_misses", 0)
-        print(f"  After first request: misses={mid_misses}")
+        after_first = get_cache_metrics(metrics_url)
+        print(f"  After first request: {after_first}")
+        self.assertGreater(
+            after_first["router_cache_misses"], initial["router_cache_misses"],
+            "The first request with a new prompt should be a cache miss"
+        )
 
         # Second request - should be cache hit
         print("  Sending second request (expect cache hit)...")
         status2, response2, headers2 = send_chat_request(api_url, unique_prompt)
         self.assertEqual(status2, 200, f"Second request failed: {response2}")
         backend2 = extract_backend_id(response2, headers2)
-        self.assertIsNotNone(backend2, f"Could not extract backend ID from second request")
+        self.assertIsNotNone(backend2, "Could not extract backend ID from second request")
         print(f"  Second request: routed to backend {backend2}")
 
-        # Should route to same backend
+        final = get_cache_metrics(metrics_url)
+        print(f"  Final: {final}")
+
+        # The same backend alone proves little: with two backends, a request that
+        # is placed as a new prompt often lands there too.
+        self.assertGreater(
+            final["router_cache_hits"], after_first["router_cache_hits"],
+            "The second request should follow the route learned from the first"
+        )
         self.assertEqual(backend1, backend2, "Second request should route to same backend")
 
-        # Small delay for metrics to update
-        time.sleep(0.5)
-
-        # Check metrics after second request
-        final_metrics = get_cache_metrics(metrics_url)
-        final_hits = final_metrics.get("radix_tree_lookup_hits", 0)
-        print(f"  Final: hits={final_hits}")
-
-        # Radix tree lookup hits should have increased
-        # (Note: exact increment depends on implementation details)
-        print(f"  PASSED: Route learned and cache entry created")
+        print("  PASSED: Route learned and cache entry created")
 
     def test_03_router_cache_hits_increase_with_repeated_requests(self):
         """Verify that router cache hits increase with repeated similar requests.
@@ -342,6 +338,8 @@ class PrefixRoutingTest(ClusterTestCase):
         time.sleep(PROPAGATION_TIMEOUT)
 
         # Send same request to node2 - should route to same backend
+        node2_metrics = NODES["node2"]["metrics"]
+        hits_before = get_cache_metrics(node2_metrics)["router_cache_hits"]
         print("  Sending same request to node2...")
         status2, response2, headers2 = send_chat_request(node2_api, unique_prompt)
         self.assertEqual(status2, 200, f"Node2 request failed: {response2}")
@@ -353,6 +351,11 @@ class PrefixRoutingTest(ClusterTestCase):
         self.assertEqual(
             backend1, backend2,
             f"Route should propagate: node1->backend{backend1}, node2->backend{backend2}"
+        )
+        # node2 has never seen this prompt, so only node1's route can make this a hit
+        self.assertGreater(
+            get_cache_metrics(node2_metrics)["router_cache_hits"], hits_before,
+            "node2 should have followed the route learned on node1"
         )
 
         print(f"  PASSED: Route propagated from node1 to node2")
@@ -440,6 +443,15 @@ class PrefixRoutingTest(ClusterTestCase):
             f"Router cache metrics should increase after requests: initial={initial_activity}, final={final_activity}"
         )
 
+        self.assertGreater(
+            final["router_cache_misses"], initial["router_cache_misses"],
+            "The first request with a new prompt should be counted as a cache miss"
+        )
+        self.assertGreater(
+            final["router_cache_hits"], initial["router_cache_hits"],
+            "The second, identical request should be counted as a cache hit"
+        )
+
         print(f"  PASSED: Metrics are being recorded correctly")
 
     def test_08_all_nodes_route_consistently_for_same_prefix(self):
@@ -466,8 +478,12 @@ class PrefixRoutingTest(ClusterTestCase):
 
         # Now query all nodes
         results = {}
+        followed_route = {}
         for node_name, endpoints in NODES.items():
+            hits_before = get_cache_metrics(endpoints["metrics"])["router_cache_hits"]
             status, response, headers = send_chat_request(endpoints["api"], unique_prompt)
+            hits_after = get_cache_metrics(endpoints["metrics"])["router_cache_hits"]
+            followed_route[node_name] = hits_after > hits_before
             if status == 200:
                 backend = extract_backend_id(response, headers)
                 results[node_name] = backend
@@ -485,8 +501,69 @@ class PrefixRoutingTest(ClusterTestCase):
             len(unique_backends), 1,
             f"All nodes should route to same backend, got: {results}"
         )
+        self.assertTrue(
+            all(followed_route.values()),
+            f"Every node should have followed the route learned on node1: {followed_route}"
+        )
 
         print(f"  PASSED: All 3 nodes route to backend {expected_backend}")
+
+    def test_09_short_system_prompt_conversation_keeps_its_backend(self):
+        """Verify that a conversation with a very short system prompt keeps its backend.
+
+        "You are a helpful assistant." is 6 tokens, and routes are stored in whole
+        blocks of 16.  Ranvier must then remember the start of the conversation
+        instead.  Up to 2.5.0 it remembered nothing, and every turn was placed as
+        a new prompt on the backend with the least remembered traffic.
+        """
+        print("\nTest: Short system prompt conversation keeps its backend")
+
+        api_url = NODES["node1"]["api"]
+        metrics_url = NODES["node1"]["metrics"]
+        turns = 8
+
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": (
+                "I am planning a week in the mountains with two friends in early autumn. "
+                "Which clothes should we pack if we want to hike every day and the nights are cold?"
+            )},
+        ]
+
+        backend_ids = []
+        hits = 0
+        for turn in range(turns):
+            before = get_cache_metrics(metrics_url)["router_cache_hits"]
+            status, response, headers = send_chat_request(api_url, messages)
+            self.assertEqual(status, 200, f"Turn {turn + 1} failed: {response}")
+            backend_id = extract_backend_id(response, headers)
+            self.assertIsNotNone(backend_id, f"Could not extract backend ID in turn {turn + 1}")
+            if turn > 0 and get_cache_metrics(metrics_url)["router_cache_hits"] > before:
+                hits += 1
+            backend_ids.append(backend_id)
+            messages.append({"role": "assistant", "content": response})
+            messages.append({"role": "user", "content": f"Thank you. Now tell me more about point {turn + 1}."})
+
+            # Someone else's prompt between two turns: its route changes which
+            # backend has the least remembered traffic.
+            time.sleep(0.1)
+            status, response, _ = send_chat_request(api_url, generate_unique_prompt(seed=60000 + turn))
+            self.assertEqual(status, 200, f"Other prompt {turn + 1} failed: {response}")
+            time.sleep(0.1)
+
+        print(f"  Backends by turn: {backend_ids}")
+        print(f"  Follow-up turns that followed a remembered route: {hits} of {turns - 1}")
+
+        self.assertEqual(
+            hits, turns - 1,
+            "Every follow-up turn should follow the route learned from the first one"
+        )
+        self.assertEqual(
+            len(set(backend_ids)), 1,
+            f"All turns should go to the same backend, got: {backend_ids}"
+        )
+
+        print(f"  PASSED: All {turns} turns went to backend {backend_ids[0]}")
 
 
 # =============================================================================

@@ -178,6 +178,8 @@ Ranvier automatically extracts and tokenizes system messages from chat completio
 
 The system message tokens become the prefix boundary. This works transparently without client changes.
 
+**Short system messages:** routes are stored in whole blocks of `block_alignment` tokens (16 by default), so a boundary shorter than one block could never be remembered. "You are a helpful assistant." is 6 tokens. Ranvier ignores such a boundary, from automatic detection or from the client, and uses the first `prefix_token_length` tokens of the conversation instead, as if there were no system message. The rule is `routing_key_length()` in `parse_utils.hpp`; lookup and both learn paths call it, so they always agree on the key.
+
 #### 2. Client-Provided Prefix Boundary (Opt-in)
 
 Clients can explicitly specify their prefix length using the `prefix_token_count` field:
@@ -267,7 +269,7 @@ Client-provided `prefix_boundaries` is gated on **both** `accept_client_prefix_b
 | Option | Default | Env Variable | Description |
 |--------|---------|--------------|-------------|
 | `enable_prefix_boundary` | `true` | `RANVIER_ENABLE_PREFIX_BOUNDARY` | Enable automatic system message detection |
-| `min_prefix_boundary_tokens` | `4` | `RANVIER_MIN_PREFIX_BOUNDARY_TOKENS` | Minimum tokens for valid boundary |
+| `min_prefix_boundary_tokens` | `4` | `RANVIER_MIN_PREFIX_BOUNDARY_TOKENS` | Minimum tokens for valid boundary. Values below `block_alignment` act as `block_alignment` |
 | `accept_client_prefix_boundary` | `false` | `RANVIER_ACCEPT_CLIENT_PREFIX_BOUNDARY` | Accept client-provided `prefix_token_count` |
 | `enable_multi_depth_routing` | `false` | `RANVIER_ENABLE_MULTI_DEPTH_ROUTING` | Store routes at multiple message depths |
 
@@ -368,7 +370,7 @@ routing:
 | `replication.max_holders` | `0` | Replication by diversion (0–64, needs `kv_events`); see Unified Route Scoring and [cache-residency-routing.md](cache-residency-routing.md) |
 | `miss_placement` | `least_loaded` | Was `hash` until 2026-10-05. `hash` places a new prefix in its hash bucket; `least_loaded` on the candidate holding the fewest learned-route tokens, then fewest routes, then lowest load, then probe order |
 | `enable_prefix_boundary` | `true` | Detect system message boundaries for multi-turn |
-| `min_prefix_boundary_tokens` | `4` | Minimum system message tokens to use as boundary |
+| `min_prefix_boundary_tokens` | `4` | Minimum system message tokens to use as boundary (at least `block_alignment` applies) |
 | `accept_client_prefix_boundary` | `false` | Accept client-provided `prefix_token_count` / `prefix_boundaries` |
 | `enable_multi_depth_routing` | `false` | Store routes at multiple message depths |
 

@@ -321,6 +321,7 @@ public:
     //                  If provided and > 0, the hash fallback uses this boundary instead of
     //                  prefix_token_length. This ensures consistent routing across cluster nodes
     //                  for requests sharing the same system prompt but different user queries.
+    //                  Ignored when shorter than block_alignment (see routing_key_length).
     RouteResult route_request(const std::vector<int32_t>& tokens,
                               const std::string& request_id = "",
                               size_t prefix_boundary = 0,
@@ -341,6 +342,7 @@ public:
     //                  If provided and > 0, route is stored at this boundary instead of
     //                  full prefix_token_length. This enables prefix-aware routing for
     //                  multi-turn conversations where requests share a common system prompt.
+    //                  Ignored when shorter than block_alignment (see routing_key_length).
     // Also broadcasts to cluster peers if gossip is enabled
     seastar::future<bool> learn_route_global(std::vector<int32_t> tokens, BackendId backend,
                                               const std::string& request_id = "",
@@ -353,7 +355,8 @@ public:
     //
     // prefix_boundaries: Vector of cumulative token counts where routes should be stored.
     //                   Routes are stored at each boundary, allowing lookups to match
-    //                   at any conversation depth.
+    //                   at any conversation depth. Boundaries shorter than
+    //                   block_alignment are skipped.
     //
     // Example: boundaries = [256, 306, 406] stores 3 routes:
     //   - tokens[0..256] → backend (system message)

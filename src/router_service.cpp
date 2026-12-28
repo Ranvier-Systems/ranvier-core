@@ -2972,10 +2972,11 @@ RouteResult RouterService::route_request(const std::vector<int32_t>& tokens,
     // populate matched_prefix_depth on cache_hit so the telemetry sink can
     // plot a prefix-reuse-depth histogram per bucket. NOT the ART's
     // internal path-compressed depth — that lives behind get_backend_for_prefix.
-    const size_t effective_prefix_len = (prefix_boundary > 0)
-        ? prefix_boundary
-        : std::min(tokens.size(),
-                   g_shard_state ? shard_state().config.prefix_token_length : tokens.size());
+    const size_t effective_prefix_len = g_shard_state
+        ? routing_key_length(tokens.size(), prefix_boundary,
+                             shard_state().config.prefix_token_length,
+                             shard_state().config.block_alignment)
+        : tokens.size();
 
     if (routing_mode == RoutingConfig::RoutingMode::PREFIX) {
         // PREFIX mode: ART lookup + consistent hash fallback (learns routes)
@@ -3327,9 +3328,9 @@ PrefixRouteResult RouterService::get_backend_for_prefix(const std::vector<int32_
     }
 
     // Determine prefix length for hash fallback:
-    // 1. If prefix_boundary is valid (> 0 and <= tokens.size()), use it
-    //    This ensures consistent hashing across cluster nodes for requests
-    //    with the same system message but different user queries.
+    // 1. If prefix_boundary is valid (at least one block and <= tokens.size()),
+    //    use it. This ensures consistent hashing across cluster nodes for
+    //    requests with the same system message but different user queries.
     // 2. Otherwise, fall back to prefix_token_length (default: 128)
     //
     // NOTE (BACKLOG §21): the prefix_boundary branch is deliberately NOT capped —
@@ -3341,12 +3342,9 @@ PrefixRouteResult RouterService::get_backend_for_prefix(const std::vector<int32_
     // boundary-identity invariant breaks and native-KV route-learning stops
     // matching routing lookups. If ever needed, gate it behind an opt-in
     // prefix_hash_max_tokens (default unbounded), not a default change.
-    size_t prefix_len;
-    if (prefix_boundary > 0 && prefix_boundary <= tokens.size()) {
-        prefix_len = prefix_boundary;
-    } else {
-        prefix_len = std::min(tokens.size(), state.config.prefix_token_length);
-    }
+    const size_t prefix_len = routing_key_length(tokens.size(), prefix_boundary,
+                                                 state.config.prefix_token_length,
+                                                 state.config.block_alignment);
     if (prefix_len == 0) {
         // No tokens to route on — fall back to the first role-eligible
         // backend (not an ART hit). A token-less request is fresh traffic,
@@ -4261,7 +4259,8 @@ seastar::future<bool> RouterService::learn_route_global(std::vector<int32_t> tok
                                                           const std::string& request_id,
                                                           size_t prefix_boundary) {
     // Determine effective prefix length for route storage:
-    // 1. If prefix_boundary > 0 and valid, use it (truncate to shared prefix like system messages)
+    // 1. If prefix_boundary is valid (at least one block), use it (truncate to shared prefix
+    //    like system messages)
     // 2. Otherwise, fall back to config.prefix_token_length (default: 128)
     //
     // prefix_boundary enables prefix-aware routing for multi-turn conversations.
@@ -4274,14 +4273,9 @@ seastar::future<bool> RouterService::learn_route_global(std::vector<int32_t> tok
     const auto& cfg = g_shard_state->config;
     auto& state = shard_state();
 
-    size_t effective_prefix_len;
-    bool used_shared_prefix = false;
-    if (prefix_boundary > 0 && prefix_boundary <= tokens.size()) {
-        effective_prefix_len = prefix_boundary;
-        used_shared_prefix = true;
-    } else {
-        effective_prefix_len = std::min(tokens.size(), cfg.prefix_token_length);
-    }
+    const size_t effective_prefix_len = routing_key_length(
+        tokens.size(), prefix_boundary, cfg.prefix_token_length, cfg.block_alignment);
+    const bool used_shared_prefix = prefix_boundary > 0 && effective_prefix_len == prefix_boundary;
 
     if (effective_prefix_len < tokens.size()) {
         tokens.resize(effective_prefix_len);
@@ -4368,17 +4362,19 @@ seastar::future<> RouterService::learn_route_global_multi(std::vector<int32_t> t
 
     // Use shard-local config for lock-free, hot-reloadable access (same as learn_route_global)
     const size_t max_route_tokens = g_shard_state->config.max_route_tokens;
+    const size_t block_alignment = g_shard_state->config.block_alignment;
 
     if (prefix_boundaries.empty()) {
         // No boundaries provided - fall back to single-depth learning
         return learn_route_global(std::move(tokens), backend, request_id, 0).discard_result();
     }
 
-    // Filter boundaries: must be > 0 and <= tokens.size()
+    // Filter boundaries: must hold at least one block, or the tree would store
+    // nothing for them (see routing_key_length), and be <= tokens.size()
     std::vector<size_t> valid_boundaries;
     valid_boundaries.reserve(prefix_boundaries.size());
     for (size_t b : prefix_boundaries) {
-        if (b > 0 && b <= tokens.size()) {
+        if (b > 0 && b >= block_alignment && b <= tokens.size()) {
             valid_boundaries.push_back(b);
         }
     }

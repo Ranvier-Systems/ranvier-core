@@ -159,7 +159,9 @@ struct RoutingConfig {
     // boundary. Routes are stored at this boundary instead of prefix_token_length, improving
     // cache hit rates for requests sharing the same system prompt.
     bool enable_prefix_boundary = true;  // Enable automatic prefix boundary detection
-    size_t min_prefix_boundary_tokens = 4;  // Minimum system message tokens to use as boundary
+    // Minimum system message tokens to use as boundary. A system message shorter than
+    // block_alignment is never used: no route could be stored for it.
+    size_t min_prefix_boundary_tokens = 4;
 
     // Client-provided prefix boundary (prefix_token_count field in requests)
     // When enabled, clients can include a "prefix_token_count" field in their requests

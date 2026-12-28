@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Conversations with a short system prompt now stay on their backend.** Ranvier identifies a
+  conversation by its system prompt, but it stores routes only in whole blocks of 16 tokens. A shorter
+  system prompt was used anyway ("You are a helpful assistant." is 6 tokens), so nothing was
+  remembered and every turn was placed as a new prompt. Since 2.2.0 such a prompt goes to the backend
+  with the least remembered traffic, so a conversation could change backend from one turn to the next
+  and lose its KV cache. With `miss_placement: hash`, the default before 2.2.0, all conversations with
+  the same short system prompt were assigned to one backend instead. Now a system prompt shorter than
+  `block_alignment` is ignored, and the first `prefix_token_length` tokens (128) of the conversation
+  are used, as for one without a system prompt. The same goes for a client's own `prefix_token_count`
+  and `prefix_boundaries`. There is nothing to configure. On 2.2.0 to 2.5.0,
+  `RANVIER_MIN_PREFIX_BOUNDARY_TOKENS=16` has the same effect for detected system prompts.
+
+### Changed
+
+- `min_prefix_boundary_tokens` below `block_alignment` now acts as `block_alignment`. For short system
+  prompts, `prefix_boundary_skipped` goes up instead of `prefix_boundary_used`.
+
 ## [2.5.0] - 2026-12-27
 
 Ranvier now drops clients that stop reading their reply, and two problems with HTTPS on the API port
