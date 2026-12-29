@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -271,6 +273,32 @@ inline uint64_t hash_prefix(const int32_t* tokens, size_t count, uint32_t block_
     }
 
     return hash;
+}
+
+/**
+ * Number of leading tokens that identify a request for prefix routing.
+ *
+ * This is the shared prefix (usually the system prompt) when one is known, else
+ * the first prefix_token_length tokens. RadixTree stores whole blocks only, so a
+ * shared prefix shorter than block_alignment can never be remembered: keying on
+ * it would place every turn of the conversation as a new prompt. It is ignored,
+ * and the request is keyed as if it had no shared prefix.
+ *
+ * Lookup and both learn paths must agree on this length (see the BACKLOG §21
+ * note in get_backend_for_prefix), so they all call this function.
+ *
+ * @param token_count Tokens in the request
+ * @param prefix_boundary Length of the shared prefix, 0 if unknown
+ * @param prefix_token_length Key length without a shared prefix (default 128)
+ * @param block_alignment vLLM block size (typically 16)
+ */
+inline size_t routing_key_length(size_t token_count, size_t prefix_boundary,
+                                 size_t prefix_token_length, uint32_t block_alignment) {
+    if (prefix_boundary > 0 && prefix_boundary >= block_alignment &&
+        prefix_boundary <= token_count) {
+        return prefix_boundary;
+    }
+    return std::min(token_count, prefix_token_length);
 }
 
 // Buffer size for hex-encoded prefix hash (16 hex chars + null terminator)

@@ -24,6 +24,7 @@
 #include <chrono>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -3862,6 +3863,82 @@ TEST_F(BoundedLoadTest, LeastLoadedPlacementKeepsSubAlignmentLearnsInTheBatch) {
     RouterService::learn_route_for_testing(tokens, 2);
     EXPECT_EQ(RouterService::local_routes_converged_for_testing(), 0u);
     EXPECT_FALSE(RouterService::lookup_backend_for_testing(tokens).has_value());
+}
+
+// A system prompt shorter than one 16-token block cannot be stored as a route.
+// Up to 2.5.0 it was still used as the key, so such a conversation was never
+// remembered and every turn was placed as a new prompt.
+
+TEST_F(BoundedLoadTest, SharedPrefixShorterThanABlockIsIgnoredForPlacement) {
+    cfg_.block_alignment = 16;
+    router_.reset();
+    RouterService::reset_shard_state_for_testing(nullptr);
+    router_ = std::make_unique<RouterService>(cfg_);
+    register_four_backends();
+
+    std::set<BackendId> used;
+    for (int32_t c = 0; c < 64; ++c) {
+        std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6};  // the same short system prompt
+        for (int32_t i = 0; i < 60; ++i) tokens.push_back(1000 * (c + 1) + i);
+        auto with_boundary = router_->route_request(tokens, "", 6);
+        auto without = router_->route_request(tokens, "", 0);
+        ASSERT_TRUE(with_boundary.backend_id.has_value());
+        ASSERT_TRUE(without.backend_id.has_value());
+        EXPECT_EQ(*with_boundary.backend_id, *without.backend_id) << "conversation " << c;
+        used.insert(*with_boundary.backend_id);
+    }
+    // Keyed on the six shared tokens, all 64 went to one backend.
+    EXPECT_GT(used.size(), 1u);
+}
+
+TEST_F(BoundedLoadTest, SharedPrefixOfOneBlockStillDecidesPlacement) {
+    cfg_.block_alignment = 16;
+    router_.reset();
+    RouterService::reset_shard_state_for_testing(nullptr);
+    router_ = std::make_unique<RouterService>(cfg_);
+    register_four_backends();
+
+    std::set<BackendId> used;
+    for (int32_t c = 0; c < 64; ++c) {
+        std::vector<int32_t> tokens;
+        for (int32_t i = 1; i <= 16; ++i) tokens.push_back(i);  // the same system prompt
+        for (int32_t i = 0; i < 60; ++i) tokens.push_back(1000 * (c + 1) + i);
+        auto result = router_->route_request(tokens, "", 16);
+        ASSERT_TRUE(result.backend_id.has_value());
+        used.insert(*result.backend_id);
+    }
+    EXPECT_EQ(used.size(), 1u);
+}
+
+TEST_F(BoundedLoadTest, LearnIgnoresASharedPrefixShorterThanABlock) {
+    cfg_.miss_placement = RoutingConfig::MissPlacement::LEAST_LOADED;
+    cfg_.block_alignment = 16;
+    router_.reset();
+    RouterService::reset_shard_state_for_testing(nullptr);
+    router_ = std::make_unique<RouterService>(cfg_);
+    register_four_backends();
+
+    std::vector<int32_t> turn1;
+    for (int32_t i = 0; i < 40; ++i) turn1.push_back(9000 + i);
+    RouterService::insert_route_for_testing(turn1, 2);  // stored at 32 tokens
+
+    // Learning looks for an existing route under the key it would store. With
+    // the 6-token boundary as the key there is none, and it would buffer a route
+    // that stores nothing. As in LeastLoadedPlacementDoesNotRelearnASettledPrefix,
+    // the found route returns a ready future, so no reactor is needed.
+    auto fut = router_->learn_route_global(turn1, 2, "short-prefix", 6);
+    ASSERT_TRUE(fut.available());
+    EXPECT_FALSE(fut.get());
+
+    // Backend 2 now holds the most route tokens, so a turn placed as a new
+    // prompt would go elsewhere. The next turn must find the route instead.
+    std::vector<int32_t> turn2 = turn1;
+    for (int32_t i = 0; i < 160; ++i) turn2.push_back(20000 + i);
+    auto result = router_->route_request(turn2, "", 6);
+    ASSERT_TRUE(result.backend_id.has_value());
+    EXPECT_EQ(*result.backend_id, 2);
+    EXPECT_TRUE(result.cache_hit);
+    EXPECT_EQ(result.matched_prefix_depth, 128u);  // the default key, not 6
 }
 
 TEST_F(BoundedLoadTest, HashPlacementLocalLearnStillOverridesGossip) {

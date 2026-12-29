@@ -1901,10 +1901,12 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
                 body_view, _config.enable_multi_depth_routing, _config.chat_template);
         }
 
-        // Build config for boundary detection strategies
+        // Build config for boundary detection strategies. The router ignores a
+        // boundary shorter than one block (routing_key_length), so count it as
+        // skipped here rather than used.
         BoundaryDetectionConfig bd_config{
             _config.enable_multi_depth_routing,
-            _config.min_prefix_boundary_tokens
+            std::max<size_t>(_config.min_prefix_boundary_tokens, _config.block_alignment)
         };
 
         // Strategy 1: Fast marker scan (llama3/chatml — exact boundaries)
