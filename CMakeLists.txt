@@ -111,8 +111,9 @@ if(WITH_TELEMETRY)
     # Provides distributed tracing with Zipkin HTTP export support
     # Note: OTLP export requires protobuf; use WITH_OTLP_HTTP=ON if protobuf is installed
     find_package(Protobuf QUIET)
-    # OpenTelemetry uses this target if it exists. Left alone, it downloads
-    # nlohmann/json 3.11.2 during the build, which CMake 4 refuses to configure.
+    # OpenTelemetry uses this package or target if it exists (json-devel on Fedora).
+    # Left alone, it downloads nlohmann/json 3.11.2 during the build, which CMake 4
+    # refuses to configure.
     find_package(nlohmann_json QUIET)
     if(NOT nlohmann_json_FOUND)
         FetchContent_Declare(

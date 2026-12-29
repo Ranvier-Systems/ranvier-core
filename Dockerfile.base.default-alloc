@@ -139,7 +139,7 @@ WORKDIR /tmp
 #   - --disable-lttng: Ranvier does not use Seastar's IO tracing, and with it
 #     every image would need the LTTng libraries.
 #   - Seastar refuses c-ares 1.34.7 and 1.34.8, which can freeze DNS lookups.
-#     Fedora 44 has 1.34.9.
+#     Fedora 44 has 1.34.9 (checked 2026-12-29).
 # Bump deliberately, as one tracked change, in all three Dockerfiles that name
 # it, and rebuild.
 ARG SEASTAR_REF=6a3b5f20214a5f83dd2e47785733bea22af34078
