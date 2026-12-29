@@ -6,24 +6,57 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-29
+
+One fix: a conversation with a short system prompt now stays on its backend. **Recommended for everyone
+on 2.2.0 or later whose system prompt is shorter than 16 tokens**, such as "You are a helpful
+assistant." If you have set a chat template, the markers it adds count towards the 16.
+
+### Upgrade notes
+
+**From 2.5.0 there is no configuration to change**, and the gossip and SQLite formats are the same.
+If your system prompts are that short, you may notice:
+
+- **More remembered routes.** Each conversation now gets its own, where there was none before. The
+  limit (`max_routes`, 100,000 per core) and the expiry time have not changed.
+- **Different metrics.** The cache-hit ratio goes up. `prefix_boundary_skipped` goes up instead of
+  `prefix_boundary_used`.
+
+From 2.4.x, read the 2.5.0 upgrade notes too. From 2.3.x or older, also the 2.4.0 ones.
+
 ### Fixed
 
 - **Conversations with a short system prompt now stay on their backend.** Ranvier identifies a
   conversation by its system prompt, but it stores routes only in whole blocks of 16 tokens. A shorter
-  system prompt was used anyway ("You are a helpful assistant." is 6 tokens), so nothing was
-  remembered and every turn was placed as a new prompt. Since 2.2.0 such a prompt goes to the backend
-  with the least remembered traffic, so a conversation could change backend from one turn to the next
-  and lose its KV cache. With `miss_placement: hash`, the default before 2.2.0, all conversations with
-  the same short system prompt were assigned to one backend instead. Now a system prompt shorter than
-  `block_alignment` is ignored, and the first `prefix_token_length` tokens (128) of the conversation
-  are used, as for one without a system prompt. The same goes for a client's own `prefix_token_count`
-  and `prefix_boundaries`. There is nothing to configure. On 2.2.0 to 2.5.0,
+  system prompt was used anyway, so nothing was remembered and every turn was placed as a new prompt.
+  Since 2.2.0 that means the backend with the least remembered traffic, so a conversation could change
+  backend from one turn to the next and lose its KV cache. With `miss_placement: hash`, the default
+  before 2.2.0, all conversations with the same short system prompt were assigned to one or a few
+  backends instead. Now a system prompt shorter than `block_alignment` is ignored, and the first
+  `prefix_token_length` tokens (128) of the conversation are used, as for one without a system prompt.
+  The same goes for a client's own `prefix_token_count` and `prefix_boundaries`. If you cannot upgrade,
   `RANVIER_MIN_PREFIX_BOUNDARY_TOKENS=16` has the same effect for detected system prompts.
+  BACKLOG §31.
 
 ### Changed
 
-- `min_prefix_boundary_tokens` below `block_alignment` now acts as `block_alignment`. For short system
-  prompts, `prefix_boundary_skipped` goes up instead of `prefix_boundary_used`.
+- `min_prefix_boundary_tokens` below `block_alignment` now acts as `block_alignment`. The default stays
+  at 4.
+
+### Measurement status
+
+- **Not re-run on GPU hardware.** The results in the README are not affected by this bug, because none
+  of those runs used a system prompt this short. The note in 2.4.0 about the published
+  time-to-first-token figures still applies.
+- **One older comparison is affected:** the LMSYS conversations result of February 2026, whose three
+  system prompts are 6–12 tokens. Nearly every conversation with the same system prompt went to the
+  same backend, so at most three of the eight did the work. Its conclusion, that prefix routing does
+  little for general chat, needs to be measured again. BACKLOG §31.
+- **Simulated on the same LMSYS conversations,** with the real route tree and 8 backends: 3,641 of
+  9,267 follow-up turns changed backend before the fix and 510 after it. All 510 came after a turn of
+  fewer than 16 tokens in total, which is too short to remember.
+- **Checked in CI on the merged code:** a conversation with a short system prompt kept its backend for
+  all 8 turns on a three-node cluster. The CI benchmark was unchanged: P50 4 ms, P99 13 ms.
 
 ## [2.5.0] - 2026-12-27
 

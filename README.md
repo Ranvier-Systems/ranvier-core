@@ -20,19 +20,20 @@ Start Ranvier with Docker:
 
 ```bash
 docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 \
-  ghcr.io/ranvier-systems/ranvier:2.5.0
+  ghcr.io/ranvier-systems/ranvier:2.5.1
 ```
 
-`2.5.0` is the latest release (2026-12-27): it drops clients that stop reading their reply, and
-fixes a possible crash with HTTPS on more than one core. The `:latest` tag tracks `main`, which
-carries unreleased changes; read [CHANGELOG → Unreleased](CHANGELOG.md#unreleased) before using it.
+`2.5.1` is the latest release (2026-12-29): 2.5.0 plus a fix that keeps conversations with a short
+system prompt on the same backend. The `:latest` tag tracks `main`, which carries unreleased changes;
+read [CHANGELOG → Unreleased](CHANGELOG.md#unreleased) before using it.
 
-**Upgrading:** from 2.4.x there is no configuration to change, but a client that accepts no data for
-60 seconds is now disconnected: [2.5.0 upgrade notes](CHANGELOG.md#250---2026-12-27). Since 2.4.0,
-failed requests return an HTTP error status instead of a 200, so from 2.3.x or older, check how your
-clients handle errors and retries: [2.4.0 upgrade notes](CHANGELOG.md#240---2026-12-27). No routing
-default has changed since 2.2.0. From 2.2.0, read the [2.3.0 upgrade
-notes](CHANGELOG.md#230---2026-12-26) too; from 2.1.0, also the [2.2.0
+**Upgrading:** from 2.5.0 there is nothing to change; the [2.5.1 upgrade
+notes](CHANGELOG.md#251---2026-12-29) say what you may notice. Since 2.5.0, a client that accepts no
+data for 60 seconds is disconnected, so from 2.4.x, read the [2.5.0 upgrade
+notes](CHANGELOG.md#250---2026-12-27) too. Since 2.4.0, failed requests return an HTTP error status
+instead of a 200, so from 2.3.x or older, check how your clients handle errors and retries: [2.4.0
+upgrade notes](CHANGELOG.md#240---2026-12-27). No routing default has changed since 2.2.0. From 2.2.0,
+read the [2.3.0 upgrade notes](CHANGELOG.md#230---2026-12-26) too; from 2.1.0, also the [2.2.0
 ones](CHANGELOG.md#220---2026-10-06), where five routing defaults changed.
 
 It starts with built-in defaults and no backends. Register each of your LLM servers, using an
@@ -204,7 +205,7 @@ See the [Benchmark Guide](docs/benchmarks/benchmark-guide-8xA100.md) for methodo
 - Ranvier Local: discovery of local backends such as Ollama and LM Studio
 - Kubernetes EndpointSlice discovery and a Helm chart
 
-**Measurement status of 2.5.0:** nothing was re-run on GPU hardware for 2.4.0 or later, and the published TTFT figures include the delay that 2.4.0 removes (see the note under [Benchmark Results](#benchmark-results)). The routing defaults are 2.2.0's, measured on 8×A100 with the 2.2.0 image at three repeats per row. The KV-event stream and replication were measured on CodeLlama-13B with the `llama2` template only, at three repeats. The alignment probe merged after the last GPU session. Endpoint Picker mode, pool roles, Kimi templates, and the stream with any other model have not been exercised on GPU hardware; they are opt-in and ship as experimental. See also the measurement status of [2.4.0](CHANGELOG.md#240---2026-12-27) and [2.3.0](CHANGELOG.md#230---2026-12-26) in the changelog.
+**Measurement status of 2.5.1:** nothing was re-run on GPU hardware for 2.4.0 or later, and the published TTFT figures include the delay that 2.4.0 removes (see the note under [Benchmark Results](#benchmark-results)). The routing defaults are 2.2.0's, measured on 8×A100 with the 2.2.0 image at three repeats per row. The KV-event stream and replication were measured on CodeLlama-13B with the `llama2` template only, at three repeats. The alignment probe merged after the last GPU session. Endpoint Picker mode, pool roles, Kimi templates, and the stream with any other model have not been exercised on GPU hardware; they are opt-in and ship as experimental. See also the measurement status of [2.4.0](CHANGELOG.md#240---2026-12-27) and [2.3.0](CHANGELOG.md#230---2026-12-26) in the changelog.
 
 The roadmap that produced 2.0.0 is in [VISION.md](docs/architecture/VISION.md).
 
@@ -317,7 +318,7 @@ Pre-built images are available on GitHub Container Registry (linux/amd64, linux/
 
 ```bash
 # Pull the latest release
-docker pull ghcr.io/ranvier-systems/ranvier:2.5.0
+docker pull ghcr.io/ranvier-systems/ranvier:2.5.1
 
 # Pull whatever is on main (unreleased; see CHANGELOG → Unreleased)
 docker pull ghcr.io/ranvier-systems/ranvier:latest
@@ -326,7 +327,7 @@ docker pull ghcr.io/ranvier-systems/ranvier:latest
 docker pull ghcr.io/ranvier-systems/ranvier:sha-abc1234
 
 # Run with required IPC_LOCK capability
-docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 ghcr.io/ranvier-systems/ranvier:2.5.0
+docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 ghcr.io/ranvier-systems/ranvier:2.5.1
 ```
 
 Build from source (optional):
@@ -409,7 +410,7 @@ See [Kubernetes Deployment Guide](docs/deployment/kubernetes.md) for detailed co
 
 ## Project status
 
-- **Latest release:** 2.5.0 (2026-12-27), on the [Releases page](https://github.com/Ranvier-Systems/ranvier-core/releases) and in [CHANGELOG.md](CHANGELOG.md). `main` carries unreleased work.
+- **Latest release:** 2.5.1 (2026-12-29), on the [Releases page](https://github.com/Ranvier-Systems/ranvier-core/releases) and in [CHANGELOG.md](CHANGELOG.md). `main` carries unreleased work.
 - **Maintainer:** one, part-time. Issues and pull requests are welcome; expect a response within a week rather than a day. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Security:** see [SECURITY.md](SECURITY.md) for how to report a vulnerability and for the known hardening gaps. In short: backend connections are not yet encrypted, so terminate TLS in front of Ranvier, and do not expose the metrics/admin port publicly.
 - **Provenance:** a large share of this codebase was written with AI coding agents working under the maintainer's direction and review. Every change goes through the same CI (unit tests, sanitizers, fuzzers) and the Seastar rules in `.dev-context/claude-context.md`, and contributions are held to the same bar whether or not an agent helped write them.

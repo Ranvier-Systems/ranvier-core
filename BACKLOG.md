@@ -2552,12 +2552,12 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       `api_listener_test` covers HTTPS on two shards, and the disconnect, with real clients on the real
       reactor. It passed on `f04613b`, also in the Sanitizer Tests run, which reported no memory
       errors. It does not reproduce the race itself.
-- [x] **[HIGH] A conversation with a short system prompt was never remembered.** Fixed after 2.5.0.
+- [x] **[HIGH] A conversation with a short system prompt was never remembered.** Fixed in 2.5.1.
       Found through `test_prefix_routing.py::test_02`, which failed once on 2026-12-27. The detected
       system prompt was the routing key from 4 tokens up (`min_prefix_boundary_tokens`), but
       `RadixTree::insert()` stores nothing below `block_alignment` (16). So with a system prompt of 4
       to 15 tokens, every turn was a cache miss and was placed as a new prompt: by hash before 2.2.0
-      (all conversations with that prompt got the same backend), by least remembered traffic since
+      (all conversations with that prompt got one or a few backends), by least remembered traffic since
       (the backend can change between turns). `routing_key_length()` (`src/parse_utils.hpp`) now
       ignores a boundary shorter than one block. Lookup and both learn paths use it.
       **Why the tests missed it:** the prompts in `test_02`, 05, 07 and 08 were 11–13 tokens, so
@@ -2566,8 +2566,24 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       other nodes too. `test_09` covers the short system prompt.
       **Checked on 2026-12-28** in a simulation with the real route tree and boundary detection, two
       backends and other traffic: 758 of 1,400 follow-up turns changed backend before, none after.
-      `router_service_test` passes when linked without Seastar's reactor, and its new tests fail
-      on the old code. The changed integration tests have not run yet.
+      Two of the three new tests in `router_service_test` fail on the old code. On `c388165` all unit
+      tests passed, also under the sanitizers, and `test_prefix_routing.py` passed locally and in CI,
+      with 7 of 7 follow-up turns in `test_09` using the remembered route. No test covers the
+      skipping of short boundaries in multi-depth routing, which is off by default.
+- [ ] **[HIGH] Repeat the LMSYS comparison on GPUs.** The run in
+      `docs/benchmarks/history/benchmark-history-8xA100.md` ("When Prefix-Aware Routing Helps") had a
+      P50 TTFT 12% worse than round-robin and concluded that prefix routing does little for general
+      chat. All 9,950 conversations in `lmsys_10k_shared_prefix.jsonl` have one of three system
+      prompts of 6, 11 or 12 tokens, and the code of that date (`b7750a7`, 2026-02-01) had the bug
+      above. The table's own "Cache Hit Rate" of 99.8% shows the effect: that client counted a hit
+      when a request reached the first backend seen for its system prompt, not when vLLM had it cached.
+      So nearly all requests went to at most three of the eight backends.
+      **Simulated on 2026-12-29** with that file, the real route tree, 8 backends, 20 conversations at
+      a time and no load diversion: with `least_loaded`, 3,641 of 9,267 follow-up turns changed
+      backend before the fix and 510 after, all 510 following a turn under 16 tokens in total. The
+      busiest backend had 13.7% of the requests, against 21.4% for the old rule with `hash`.
+      Run it together with the TTFT re-measurement above:
+      `./scripts/bench.sh --compare --prompt-file tests/integration/data/lmsys/lmsys_10k_shared_prefix.jsonl`.
 
 ---
 
