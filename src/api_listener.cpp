@@ -16,8 +16,7 @@ seastar::future<> listen_on_every_shard(
     seastar::socket_address addr,
     const seastar::tls::credentials_builder* tls,
     std::chrono::milliseconds client_stall_limit) {
-    // What http_server::listen() does, with our listener in between. The server takes
-    // a ready-made listener only through the accessor its own tests use.
+    // What http_server::listen(addr) does, with our listener in between.
     return server.server().invoke_on_all(
         [addr, tls, client_stall_limit](seastar::httpd::http_server& shard_server) {
             seastar::listen_options options;
@@ -31,10 +30,7 @@ seastar::future<> listen_on_every_shard(
                 listener = seastar::tls::listen(
                     tls->build_server_credentials(), std::move(listener));
             }
-            auto& listeners = seastar::httpd::http_server_tester::listeners(shard_server);
-            listeners.push_back(std::move(listener));
-            return shard_server.do_accepts(
-                static_cast<int>(listeners.size()) - 1, tls != nullptr);
+            return shard_server.listen(std::move(listener), tls != nullptr);
         });
 }
 

@@ -22,10 +22,10 @@
 #   docker run --rm ranvier-gie-epp:latest ctest --output-on-failure
 #
 # Override the base image (e.g. CI cache tag):
-#   docker build --build-arg BASE_IMAGE=ghcr.io/ranvier-systems/ranvier-base:latest \
+#   docker build --build-arg BASE_IMAGE=ghcr.io/ranvier-systems/ranvier-base:fedora44 \
 #                -f Dockerfile.gie-epp --target test -t ranvier-gie-epp:latest .
 # ---------------------------------------------------------
-ARG BASE_IMAGE=ghcr.io/ranvier-systems/ranvier-base:latest
+ARG BASE_IMAGE=ghcr.io/ranvier-systems/ranvier-base:fedora44
 FROM ${BASE_IMAGE} AS builder
 
 LABEL org.opencontainers.image.title="Ranvier GIE EPP Builder"

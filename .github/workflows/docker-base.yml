@@ -31,6 +31,13 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ranvier-systems/ranvier-base
+  # Names the Fedora release in Dockerfile.base. Every workflow that builds on the
+  # base image asks for this tag, not `latest`, so a Fedora upgrade cannot mix two
+  # releases: until the new base exists, those builds stop with "not found".
+  #
+  # When you upgrade Fedora, change the tag here and where it is used
+  # (`git grep fedora44`), run this workflow on the branch, and only then merge.
+  TOOLCHAIN_TAG: fedora44
 
 jobs:
   build-base:
@@ -53,6 +60,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check that the tag names the Fedora release being built
+        run: grep -qx "FROM fedora:${TOOLCHAIN_TAG#fedora}" Dockerfile.base
 
       # Larger ARM runners may not have Docker pre-configured
       - name: Set up Docker (ARM)
@@ -154,6 +164,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ env.TOOLCHAIN_TAG }}
             type=sha,prefix=sha-,format=short
             type=raw,value={{date 'YYYYMMDD'}}
 
@@ -164,7 +175,7 @@ jobs:
             $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
 
       - name: Inspect Image
-        run: docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+        run: docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TOOLCHAIN_TAG }}
 
       - name: Generate Summary
         run: |
@@ -186,11 +197,11 @@ jobs:
           echo "### Usage" >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
           echo "# Pull for local dev (auto-selects your architecture)" >> $GITHUB_STEP_SUMMARY
-          echo "docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TOOLCHAIN_TAG }}" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "# Build production image using base" >> $GITHUB_STEP_SUMMARY
           echo "docker build -f Dockerfile.production.fast \\" >> $GITHUB_STEP_SUMMARY
-          echo "  --build-arg BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest \\" >> $GITHUB_STEP_SUMMARY
+          echo "  --build-arg BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TOOLCHAIN_TAG }} \\" >> $GITHUB_STEP_SUMMARY
           echo "  -t ranvier:latest ." >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
 
@@ -198,7 +209,7 @@ jobs:
   # Default-allocator base image (Seastar rebuilt with SEASTAR_DEFAULT_ALLOCATOR)
   # ---------------------------------------------------------------------
   # Builds Dockerfile.base.default-alloc on top of the freshly-published
-  # ranvier-base:latest and pushes to ranvier-base-default-alloc:latest.
+  # ranvier-base and pushes ranvier-base-default-alloc, with the same tags.
   # See Dockerfile.base.default-alloc's header for the full rationale
   # (Seastar's per-shard allocator vs libFuzzer/CTest discovery without a
   # running reactor) and BACKLOG §18 P3 for the build-config history.
@@ -208,7 +219,7 @@ jobs:
   # of which run on ubuntu-latest (amd64). The default-alloc image is
   # explicitly NOT FOR PRODUCTION (header documents the trade-off) so the
   # arm64 local-dev case the parent image's multi-arch manifest serves
-  # doesn't apply here. Single-stage push direct to :latest (no
+  # doesn't apply here. Single-stage push direct to the tags (no
   # push-by-digest + merge dance) keeps the job shape simple.
   #
   # Cost: ~30 min on a true rebuild (Seastar reinstall in /usr/local),
@@ -259,6 +270,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.DEFAULT_ALLOC_IMAGE_NAME }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ env.TOOLCHAIN_TAG }}
             type=sha,prefix=sha-,format=short
             type=raw,value={{date 'YYYYMMDD'}}
 
@@ -273,7 +285,7 @@ jobs:
           cache-from: type=gha,scope=base-default-alloc-amd64
           cache-to: type=gha,mode=max,scope=base-default-alloc-amd64
           build-args: |
-            BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TOOLCHAIN_TAG }}
 
       - name: Generate Summary
         run: |
@@ -281,7 +293,7 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Image:** \`${{ env.REGISTRY }}/${{ env.DEFAULT_ALLOC_IMAGE_NAME }}\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Parent base:** \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest\` (rebuilt with SEASTAR_DEFAULT_ALLOCATOR)" >> $GITHUB_STEP_SUMMARY
+          echo "**Parent base:** \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TOOLCHAIN_TAG }}\` (rebuilt with SEASTAR_DEFAULT_ALLOCATOR)" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Platforms" >> $GITHUB_STEP_SUMMARY
           echo "- \`linux/amd64\` (consumers are CI-only and amd64-only)" >> $GITHUB_STEP_SUMMARY

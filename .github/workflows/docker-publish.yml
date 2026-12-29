@@ -27,7 +27,7 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ranvier-systems/ranvier
-  BASE_IMAGE: ghcr.io/ranvier-systems/ranvier-base:latest
+  BASE_IMAGE: ghcr.io/ranvier-systems/ranvier-base:fedora44
 
 jobs:
   # Verify base image exists before building (fail fast)

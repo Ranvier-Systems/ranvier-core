@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The images are now built on Fedora 44** instead of Fedora 39, which stopped getting updates in
+  November 2024. Building from source needs C++23: GCC 15 or Clang 21, or newer.
+- **Seastar is updated from July 2026 to 15 December 2026.** Clients may notice three differences in how
+  it reads requests:
+  - A request line and headers of more than 32 KiB together are refused, with 414 or 431. There was no
+    limit before.
+  - A request with both `Transfer-Encoding` and `Content-Length` gets 400. Accepting both can let a
+    request be hidden inside another one.
+  - If the client disconnects halfway through a request body, the request is dropped. Before, the part
+    that had arrived was handled as if it were complete.
+- RapidJSON is updated from the 1.1.0 release of 2016 to a commit of October 2026, because 1.1.0 does not
+  compile with GCC 16.
+- Workflows and `Dockerfile.production.fast` now use the base image `ranvier-base:fedora44` instead of
+  `:latest`. If you build with your own base image, build it again from `Dockerfile.base` first.
+
+### Added
+
+- `seastar_httpd_tls_handshake_errors`, a counter from Seastar for failed TLS handshakes with clients.
+
 ## [2.5.1] - 2026-12-29
 
 One fix: a conversation with a short system prompt now stays on its backend. **Recommended for everyone

@@ -319,9 +319,11 @@ Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
   _Complexity:_ Low
 
 - [ ] **Migrate the Seastar pin past the C++20 retirement (2026-09-09)**
-  _Justification:_ `SEASTAR_REF` is pinned to `837ecedb` (master 2026-07-16), the last state that builds as C++20 on Fedora 39/GCC 13. Upstream retired C++20 (2026-06-17), landed the first C++23-only code on 2026-08-25 (`std::views::zip` in `src/core/prometheus.cc`) and now uses `std::ranges::to`, which needs GCC 14. The pin therefore freezes Seastar bug fixes from mid-July 2026 onward. Separately, Seastar has linked LTTng-UST by default since 2026-07-07 without exporting `Seastar_LTTNG` from its installed CMake config, which breaks every static consumer (`LTTng::UST ... target was not found`); the Dockerfiles pass `--disable-lttng`, and that flag must survive the migration unless upstream fixes the export.
-  _Scope:_ one tracked change: Fedora base to a release with GCC 14+ (39 is EOL), `CMAKE_CXX_STANDARD 23` in `CMakeLists.txt`, `--c++-standard=23` in all three Dockerfiles, a fresh `SEASTAR_REF`, then the full verification ladder (`/validate`) plus a base-image build before merge. These depend on Seastar internals and need a look: `src/http_chunked_flush.cpp` (a mangled name) and `src/api_listener.cpp` with `src/client_stall_timeout.cpp` (`http_server_tester`, `do_accepts`, the socket interfaces).
-  _Location:_ `Dockerfile.base`, `Dockerfile.base.default-alloc`, `Dockerfile.production`, `CMakeLists.txt`
+  _Status:_ the change is written and type-checked (2026-12-29), but not yet built or run. It moves the images from Fedora 39 to 44 (GCC 16, Clang 22), the code from C++20 to C++23, and Seastar from `837ecedb` (2026-07-16) to `6a3b5f20` (2026-12-15), the commit ScyllaDB was using.
+  _To finish:_ run `docker-base.yml` on the branch, which publishes `ranvier-base:fedora44` and the default-allocator variant; then the unit, sanitizer, fuzz, GIE EPP, integration and benchmark workflows on the branch; then merge. Merging first would stop every build on `main` until that base image exists.
+  _Decisions:_ Fedora 44 and not 45, because 45 has protobuf 6 while its gRPC still uses protobuf 3. Fedora 44 gets updates until about June 2027. `--disable-lttng` stays: upstream has fixed the export (`Seastar_LTTNG`), but Ranvier does not use IO tracing.
+  _Left for later:_ `src/http_chunked_flush.cpp` is still needed, because Seastar's chunked sink still ignores `flush()`. opentelemetry-cpp stays at 1.14.2 and works with CMake 4 only through `CMAKE_POLICY_VERSION_MINIMUM`.
+  _Location:_ `Dockerfile*`, `CMakeLists.txt`, `.github/workflows/`, `src/application.cpp`, `src/api_listener.cpp`
   _Complexity:_ Medium
 
 ### 5.2 Testing Infrastructure

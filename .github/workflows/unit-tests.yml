@@ -20,7 +20,7 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  BASE_IMAGE: ghcr.io/ranvier-systems/ranvier-base:latest
+  BASE_IMAGE: ghcr.io/ranvier-systems/ranvier-base:fedora44
 
 jobs:
   unit-tests:

@@ -84,7 +84,7 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  DEFAULT_ALLOC_BASE: ghcr.io/ranvier-systems/ranvier-base-default-alloc:latest
+  DEFAULT_ALLOC_BASE: ghcr.io/ranvier-systems/ranvier-base-default-alloc:fedora44
 
 jobs:
   sanitizer-tests:

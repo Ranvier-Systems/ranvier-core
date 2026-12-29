@@ -2,7 +2,7 @@
 
 ## Project Essence
 
-Ranvier Core is a high-performance **Layer 7+ LLM traffic controller** built in **C++20** on the **Seastar** framework. It reduces GPU KV-cache thrashing by routing inference requests based on token prefixes rather than connection availability. On the representative 50-prefix workload (8×A100, 2026-07-13, commit `817a1b5`) it triples cache-hit rate at every load level and cuts P99 time-to-first-token by 9–13% under sustained load, with no reliable effect at moderate load and a +29% P99 regression at low load. The older ~48% and 33–44% figures came from the deprecated 5-prefix workload and are not citable (BACKLOG §25).
+Ranvier Core is a high-performance **Layer 7+ LLM traffic controller** built in **C++23** on the **Seastar** framework. It reduces GPU KV-cache thrashing by routing inference requests based on token prefixes rather than connection availability. On the representative 50-prefix workload (8×A100, 2026-07-13, commit `817a1b5`) it triples cache-hit rate at every load level and cuts P99 time-to-first-token by 9–13% under sustained load, with no reliable effect at moderate load and a +29% P99 regression at low load. The older ~48% and 33–44% figures came from the deprecated 5-prefix workload and are not citable (BACKLOG §25).
 
 **License:** Apache 2.0
 
@@ -38,7 +38,7 @@ Before writing any code, verify:
 
 | Component | Technology |
 |-----------|-----------|
-| Language | C++20 (ISO standard) |
+| Language | C++23 (ISO standard) |
 | Async Framework | Seastar (shared-nothing, thread-per-core) |
 | Build System | CMake 3.24+ with FetchContent |
 | Persistence | SQLite (WAL mode) |
@@ -366,8 +366,8 @@ Example: connection_pool.hpp
 | Seastar | system | Async I/O framework (shared-nothing) |
 | GTest | 1.14.0 | Unit testing |
 | yaml-cpp | 0.8.0 | YAML config parsing |
-| Abseil | 20240116.1 | `flat_hash_map`/`flat_hash_set` |
-| RapidJSON | 1.1.0 | JSON parsing (header-only) |
+| Abseil | 20260107.1 | `flat_hash_map`/`flat_hash_set` |
+| RapidJSON | `297637bc` | JSON parsing (header-only). A commit from master: 1.1.0 does not compile with GCC 16 |
 | SQLite3 | 3.45.0 | Persistent state (built from source if needed) |
 | tokenizers-cpp | main | Rust FFI for BPE tokenization |
 | OpenTelemetry | 1.14.2 | Distributed tracing (optional: `WITH_TELEMETRY=ON`) |
@@ -377,7 +377,7 @@ Dependencies are resolved via system packages first, with CMake FetchContent as 
 
 ## Build System
 
-**CMake 3.24+** with C++20 standard. Key CMake options:
+**CMake 3.24+** with C++23 standard. Key CMake options:
 
 - `CMAKE_BUILD_TYPE=Release` (default) or `Debug`
 - `WITH_TELEMETRY=ON/OFF` - Enable OpenTelemetry tracing

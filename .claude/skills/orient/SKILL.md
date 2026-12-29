@@ -8,7 +8,7 @@ argument-hint: [task-at-hand, optional]
 
 **Task at hand:** $ARGUMENTS
 
-Ranvier Core is a Layer 7+ LLM traffic controller: C++20 on Seastar (shared-nothing, thread-per-core). It routes inference requests by token prefix to keep GPU KV-caches warm.
+Ranvier Core is a Layer 7+ LLM traffic controller: C++23 on Seastar (shared-nothing, thread-per-core). It routes inference requests by token prefix to keep GPU KV-caches warm.
 
 ---
 

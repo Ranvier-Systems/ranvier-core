@@ -24,6 +24,7 @@
 #include <optional>
 
 #include <seastar/core/future.hh>
+#include <seastar/core/sharded.hh>  // make_foreign, foreign_ptr
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/core/temporary_buffer.hh>

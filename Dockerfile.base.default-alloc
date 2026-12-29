@@ -127,23 +127,22 @@ RUN dnf install -y zeromq-devel && dnf clean all && rm -rf /var/cache/dnf
 # Toolchain inherits from the parent ranvier-base (GCC). Downstream
 # fuzz/sanitize images install clang on top; clang-built harnesses link
 # cleanly against a GCC-built Seastar (the toolchain ABI is stable
-# enough on Fedora 39 for this), and keeping GCC here means the layer
+# enough on Fedora 44 for this), and keeping GCC here means the layer
 # matches the production base's compiler choice for everything except
 # the allocator switch.
 WORKDIR /tmp
-# Pinned Seastar commit: scylladb/seastar master as of 2026-07-16, the last
-# state the unpinned clone built here (base image run of 2026-07-18). Two
-# upstream constraints bound this pin (BACKLOG §5.1):
-#   - Seastar retired C++20 (build config 2026-06-17; first C++23-only code in
-#     src/core/prometheus.cc on 2026-08-25, std::views::zip; master also uses
-#     std::ranges::to, which needs GCC 14). Moving past this commit needs
-#     --c++-standard=23, a newer Fedora/GCC base, and Ranvier on C++23.
-#   - Since 2026-07-07 Seastar links LTTng-UST by default but its installed
-#     CMake config never tells consumers, so a static Seastar built with it
-#     fails every downstream configure with "LTTng::UST ... target was not
-#     found". Hence --disable-lttng below; Ranvier does not use IO tracing.
-# Bump deliberately, as one tracked change, and rebuild.
-ARG SEASTAR_REF=837ecedbbd8d7d2fbd71be730b7a2248d272a914
+# Pinned Seastar commit: scylladb/seastar master as of 2026-12-15, the commit
+# ScyllaDB itself was using on 2026-12-29. Seastar has no releases, so take the
+# next pin from there too: `git ls-tree HEAD seastar` in scylladb/scylladb.
+#   - Seastar supports C++23 and later, and only the last two major GCC and
+#     Clang releases. A bump may need a newer Fedora.
+#   - --disable-lttng: Ranvier does not use Seastar's IO tracing, and with it
+#     every image would need the LTTng libraries.
+#   - Seastar refuses c-ares 1.34.7 and 1.34.8, which can freeze DNS lookups.
+#     Fedora 44 has 1.34.9.
+# Bump deliberately, as one tracked change, in all three Dockerfiles that name
+# it, and rebuild.
+ARG SEASTAR_REF=6a3b5f20214a5f83dd2e47785733bea22af34078
 RUN mkdir seastar && cd seastar && \
     git init -q && \
     git remote add origin https://github.com/scylladb/seastar.git && \
@@ -155,7 +154,7 @@ RUN mkdir seastar && cd seastar && \
     ./configure.py \
         --mode=release \
         --prefix=/usr/local \
-        --c++-standard=20 \
+        --c++-standard=23 \
         --without-tests \
         --without-apps \
         --without-demos \

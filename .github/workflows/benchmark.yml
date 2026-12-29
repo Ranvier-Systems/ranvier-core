@@ -53,7 +53,7 @@ on:
 env:
   REGISTRY: ghcr.io
   RANVIER_IMAGE: ghcr.io/ranvier-systems/ranvier:latest
-  BASE_IMAGE: ghcr.io/ranvier-systems/ranvier-base:latest
+  BASE_IMAGE: ghcr.io/ranvier-systems/ranvier-base:fedora44
   BENCHMARK_USERS: ${{ inputs.benchmark_users || 100 }}
   BENCHMARK_DURATION: ${{ inputs.benchmark_duration || '60s' }}
   BENCHMARK_SPAWN_RATE: 10

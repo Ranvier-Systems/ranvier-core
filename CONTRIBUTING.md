@@ -18,9 +18,9 @@ week rather than a day.
 Seastar is heavy, so builds happen in the dev container or the base image
 (see README → Development Setup):
 
-- `docker pull ghcr.io/ranvier-systems/ranvier-base:latest`, then open the
+- `docker pull ghcr.io/ranvier-systems/ranvier-base:fedora44`, then open the
   folder in VS Code Dev Containers; or build the base image yourself with
-  `docker build -f Dockerfile.base -t ghcr.io/ranvier-systems/ranvier-base:latest .`
+  `docker build -f Dockerfile.base -t ghcr.io/ranvier-systems/ranvier-base:fedora44 .`
 - `make build` and `make test` (unit tests)
 - `make sanitize-test` (ASan/UBSan), `make fuzz-run-all` (libFuzzer harnesses)
 - `make test-integration-fast` (mock-backend integration)
