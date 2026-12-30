@@ -1,6 +1,6 @@
 # CLAUDE.md - Ranvier Core
 
-Layer 7+ LLM traffic controller. C++20 on Seastar (shared-nothing, thread-per-core).
+Layer 7+ LLM traffic controller. C++23 on Seastar (shared-nothing, thread-per-core).
 
 ## Build Constraints
 

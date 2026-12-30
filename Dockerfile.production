@@ -1,11 +1,11 @@
 # ---------------------------------------------------------
 # STAGE 1: Builder (Heavy, contains GCC, CMake, Rust)
 # ---------------------------------------------------------
-FROM fedora:39 AS builder
+FROM fedora:44 AS builder
 
-# Install Build Deps (libcurl-devel for OpenTelemetry, openssl-devel for DTLS gossip encryption)
+# Install Build Deps (libcurl-devel and json-devel for OpenTelemetry, openssl-devel for DTLS gossip encryption)
 # Layer 1: System packages (rarely changes)
-RUN dnf install -y git cmake gcc-c++ ninja-build python3 curl libcurl-devel openssl openssl-devel zeromq-devel \
+RUN dnf install -y git cmake gcc-c++ ninja-build python3 curl libcurl-devel openssl openssl-devel zeromq-devel json-devel \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
@@ -19,19 +19,18 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 # Clone, install deps, build, install, and cleanup ALL in one layer
 # This prevents the ~2GB source/build artifacts from persisting in image history
 WORKDIR /tmp
-# Pinned Seastar commit: scylladb/seastar master as of 2026-07-16, the last
-# state the unpinned clone built here (base image run of 2026-07-18). Two
-# upstream constraints bound this pin (BACKLOG §5.1):
-#   - Seastar retired C++20 (build config 2026-06-17; first C++23-only code in
-#     src/core/prometheus.cc on 2026-08-25, std::views::zip; master also uses
-#     std::ranges::to, which needs GCC 14). Moving past this commit needs
-#     --c++-standard=23, a newer Fedora/GCC base, and Ranvier on C++23.
-#   - Since 2026-07-07 Seastar links LTTng-UST by default but its installed
-#     CMake config never tells consumers, so a static Seastar built with it
-#     fails every downstream configure with "LTTng::UST ... target was not
-#     found". Hence --disable-lttng below; Ranvier does not use IO tracing.
-# Bump deliberately, as one tracked change, and rebuild.
-ARG SEASTAR_REF=837ecedbbd8d7d2fbd71be730b7a2248d272a914
+# Pinned Seastar commit: scylladb/seastar master as of 2026-12-15, the commit
+# ScyllaDB itself was using on 2026-12-29. Seastar has no releases, so take the
+# next pin from there too: `git ls-tree HEAD seastar` in scylladb/scylladb.
+#   - Seastar supports C++23 and later, and only the last two major GCC and
+#     Clang releases. A bump may need a newer Fedora.
+#   - --disable-lttng: Ranvier does not use Seastar's IO tracing, and with it
+#     every image would need the LTTng libraries.
+#   - Seastar refuses c-ares 1.34.7 and 1.34.8, which can freeze DNS lookups.
+#     Fedora 44 has 1.34.9 (checked 2026-12-29).
+# Bump deliberately, as one tracked change, in all three Dockerfiles that name
+# it, and rebuild.
+ARG SEASTAR_REF=6a3b5f20214a5f83dd2e47785733bea22af34078
 RUN mkdir seastar && cd seastar && \
     git init -q && \
     git remote add origin https://github.com/scylladb/seastar.git && \
@@ -39,7 +38,7 @@ RUN mkdir seastar && cd seastar && \
     git checkout -q FETCH_HEAD && \
     ./install-dependencies.sh && \
     dnf clean all && \
-    ./configure.py --mode=release --prefix=/usr/local --c++-standard=20 --without-tests --without-apps --without-demos --disable-lttng && \
+    ./configure.py --mode=release --prefix=/usr/local --c++-standard=23 --without-tests --without-apps --without-demos --disable-lttng && \
     ninja -j$(nproc) -C build/release install && \
     cd /tmp && \
     rm -rf seastar && \
@@ -78,7 +77,7 @@ RUN mkdir -p /src/build/runtime-libs && \
 # ---------------------------------------------------------
 # STAGE 2: Runner (Lightweight, Runtime only)
 # ---------------------------------------------------------
-FROM fedora:39
+FROM fedora:44
 
 # Install Runtime Shared Libraries (Seastar needs these)
 # curl is needed for Docker healthchecks
@@ -88,7 +87,7 @@ FROM fedora:39
 # is statically linked into ranvier_server; this just adds the operator CLI.
 RUN dnf install -y \
     libaio libasan libubsan yaml-cpp hwloc openssl curl sqlite zeromq \
-    boost-program-options boost-thread boost-system \
+    boost-program-options boost-thread \
     c-ares fmt lz4-libs liburing libatomic numactl-libs \
     gnutls protobuf protobuf-lite libxml2 cryptopp \
     lksctp-tools libunistring libtasn1 nettle p11-kit zlib systemd-libs && \

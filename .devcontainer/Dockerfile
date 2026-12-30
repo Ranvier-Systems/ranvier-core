@@ -2,7 +2,7 @@
 # Ensures dev environment exactly matches production build environment
 #
 # Option 1: Pull pre-built base from GitHub Container Registry (after CI publishes it)
-#   docker pull ghcr.io/ranvier-systems/ranvier-base:latest
+#   docker pull ghcr.io/ranvier-systems/ranvier-base:fedora44
 #
 # Option 2: Build locally (required until base image is published to ghcr.io)
 #   docker build -f Dockerfile.base -t ranvier-dev/ranvier-base:latest .

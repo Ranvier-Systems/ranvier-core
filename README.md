@@ -1,6 +1,6 @@
 # Ranvier Core
 
-> **Prefix-aware routing for self-hosted LLM fleets, in C++20 on Seastar.** Ranvier sends requests that share a prompt prefix to the backend that already holds it in KV cache, and diverts only when a backend is genuinely queued. On an 8×A100 fleet that raises vLLM's prefix-cache hit rate three to five times, cuts median time-to-first-token by 27–29% on CodeLlama-13B and serves 6–15% more requests; against round-robin it also cuts P99 by 21% on Llama-3.1-8B and 21–57% on CodeLlama-13B, though a live least-loaded router without affinity gets most of that tail reduction on its own. Every number, and the campaign that produced it: [Benchmark Results](#benchmark-results).
+> **Prefix-aware routing for self-hosted LLM fleets, in C++23 on Seastar.** Ranvier sends requests that share a prompt prefix to the backend that already holds it in KV cache, and diverts only when a backend is genuinely queued. On an 8×A100 fleet that raises vLLM's prefix-cache hit rate three to five times, cuts median time-to-first-token by 27–29% on CodeLlama-13B and serves 6–15% more requests; against round-robin it also cuts P99 by 21% on Llama-3.1-8B and 21–57% on CodeLlama-13B, though a live least-loaded router without affinity gets most of that tail reduction on its own. Every number, and the campaign that produced it: [Benchmark Results](#benchmark-results).
 >
 > *Named for the Nodes of Ranvier—enabling signals to jump gaps, just as Ranvier enables inference to skip redundant computation.*
 
@@ -9,7 +9,7 @@ A high-performance LLM traffic controller that reduces GPU cache thrashing by ro
 **Best for:** RAG with shared context, multi-turn chat with large system prompts, few-shot prompts with shared examples; any workload with 2K+ token shared prefixes. **Less benefit for:** short prompts, or a fleet whose KV cache cannot hold its share of the shared prefixes (both arms then run cache-cold).
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![C++20](https://img.shields.io/badge/C%2B%2B-20-purple.svg)](https://isocpp.org/)
+[![C++23](https://img.shields.io/badge/C%2B%2B-23-purple.svg)](https://isocpp.org/)
 [![Architecture](https://img.shields.io/badge/Architecture-Defined-blue)](docs/architecture/VISION.md)
 
 ---
@@ -337,7 +337,7 @@ Build from source (optional):
 docker build -f Dockerfile.production -t ranvier:latest .
 
 # Or use the base image strategy for faster rebuilds (~2 min)
-docker pull ghcr.io/ranvier-systems/ranvier-base:latest
+docker pull ghcr.io/ranvier-systems/ranvier-base:fedora44
 docker build -f Dockerfile.production.fast -t ranvier:latest .
 
 # Run with required IPC_LOCK capability
@@ -356,11 +356,11 @@ docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 ranvier:latest
 
 1. **Pull the base image** (pre-built from GitHub Container Registry):
    ```bash
-   docker pull ghcr.io/ranvier-systems/ranvier-base:latest
+   docker pull ghcr.io/ranvier-systems/ranvier-base:fedora44
    ```
    Or build locally if customizing:
    ```bash
-   docker build -f Dockerfile.base -t ghcr.io/ranvier-systems/ranvier-base:latest .
+   docker build -f Dockerfile.base -t ghcr.io/ranvier-systems/ranvier-base:fedora44 .
    ```
 
 2. **Open in VS Code:**

@@ -44,12 +44,12 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  BASE_IMAGE: ghcr.io/ranvier-systems/ranvier-base:latest
+  BASE_IMAGE: ghcr.io/ranvier-systems/ranvier-base:fedora44
   # Used by the stream-parser-fuzz-default-alloc job below; built and
   # published by docker-base.yml's build-base-default-alloc job (§18 P3
   # GHCR-publish spinoff). See that job and Dockerfile.base.default-alloc
   # for the allocator rationale.
-  DEFAULT_ALLOC_BASE: ghcr.io/ranvier-systems/ranvier-base-default-alloc:latest
+  DEFAULT_ALLOC_BASE: ghcr.io/ranvier-systems/ranvier-base-default-alloc:fedora44
 
 jobs:
   fuzz-tests:

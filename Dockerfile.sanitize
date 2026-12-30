@@ -90,29 +90,31 @@ RUN dnf install -y \
 # designed to provide — that detection is the whole reason ASan auto-enables
 # generations in the first place.
 #
-# Pin ABSEIL_TAG to 20230802.0 (matching what Fedora 39 ships) to keep this
-# a pure instrumentation rebuild: no version drift, only the build flags
-# change. CMake's find_package(absl) prefers /usr/local over /usr in its
-# default CONFIG search order, and the test binaries pick up an absolute
-# RPATH to /usr/local/lib64 at link time, so the distro Abseil under
-# /usr/lib64 is shadowed at both compile and runtime without needing
-# dnf-removal (which would cascade-uninstall unrelated Fedora packages).
+# The tag is the version Fedora ships, read from the installed package, to
+# keep this a pure instrumentation rebuild: no version drift, only the build
+# flags change. (ABSEIL_TAG overrides it.) CMake's find_package(absl) prefers
+# /usr/local over /usr in its default CONFIG search order, and the test
+# binaries pick up an absolute RPATH to /usr/local/lib64 at link time, so the
+# distro Abseil under /usr/lib64 is shadowed at both compile and runtime
+# without needing dnf-removal (which would cascade-uninstall unrelated Fedora
+# packages).
 #
 # Toolchain note: build with clang (matches the test binaries' compiler) so
 # the compiler-rt runtime versions agree. clang-built libabsl linked into
 # clang-built tests is the supported configuration; the GCC distro build of
 # libseastar in the parent image is unaffected because nothing here touches
 # /usr/lib64 or Seastar.
-ARG ABSEIL_TAG=20230802.0
+ARG ABSEIL_TAG=
 RUN cd /tmp \
-    && git clone --depth 1 --branch ${ABSEIL_TAG} \
+    && ABSEIL_TAG="${ABSEIL_TAG:-$(rpm -q --qf '%{VERSION}' abseil-cpp-devel)}" \
+    && git clone --depth 1 --branch "${ABSEIL_TAG}" \
         https://github.com/abseil/abseil-cpp.git abseil-cpp \
     && cmake -S abseil-cpp -B abseil-cpp/build -G Ninja \
         -DCMAKE_C_COMPILER=clang \
         -DCMAKE_CXX_COMPILER=clang++ \
         -DCMAKE_BUILD_TYPE=Debug \
         -DCMAKE_INSTALL_PREFIX=/usr/local \
-        -DCMAKE_CXX_STANDARD=20 \
+        -DCMAKE_CXX_STANDARD=23 \
         -DBUILD_SHARED_LIBS=ON \
         -DABSL_PROPAGATE_CXX_STD=ON \
         -DABSL_BUILD_TESTING=OFF \

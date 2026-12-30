@@ -39,7 +39,7 @@ on:
 env:
   REGISTRY: ghcr.io
   RANVIER_IMAGE: ghcr.io/ranvier-systems/ranvier:latest
-  BASE_IMAGE: ghcr.io/ranvier-systems/ranvier-base:latest
+  BASE_IMAGE: ghcr.io/ranvier-systems/ranvier-base:fedora44
 
 jobs:
   integration:

@@ -5,8 +5,8 @@
 # dependencies to speed up production builds.
 #
 # Build:
-#   docker build -f Dockerfile.base -t my-registry/ranvier-base:latest .
-#   docker push my-registry/ranvier-base:latest
+#   docker build -f Dockerfile.base -t my-registry/ranvier-base:fedora44 .
+#   docker push my-registry/ranvier-base:fedora44
 #
 # Rebuild this base image only when:
 #   - Upgrading Fedora version
@@ -14,7 +14,11 @@
 #   - Upgrading tokenizers-cpp version
 #   - Adding new system-level build dependencies
 # ---------------------------------------------------------
-FROM fedora:39
+# Fedora 44: GCC 16 and Clang 22, supported until about June 2027. Not 45,
+# whose protobuf 6 does not go with the gRPC it ships. The runner stages in
+# Dockerfile.production and Dockerfile.production.fast must use the same release,
+# and the published tag names it: see TOOLCHAIN_TAG in docker-base.yml.
+FROM fedora:44
 
 LABEL org.opencontainers.image.title="Ranvier Base Builder"
 LABEL org.opencontainers.image.description="Pre-built Seastar + Rust + deps for Ranvier builds"
@@ -42,6 +46,7 @@ RUN dnf install -y \
         grpc-devel \
         grpc-plugins \
         protobuf-compiler \
+        json-devel \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
@@ -51,19 +56,18 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 
 # Layer 3: Seastar - consolidated build + cleanup in single layer
 WORKDIR /tmp
-# Pinned Seastar commit: scylladb/seastar master as of 2026-07-16, the last
-# state the unpinned clone built here (base image run of 2026-07-18). Two
-# upstream constraints bound this pin (BACKLOG §5.1):
-#   - Seastar retired C++20 (build config 2026-06-17; first C++23-only code in
-#     src/core/prometheus.cc on 2026-08-25, std::views::zip; master also uses
-#     std::ranges::to, which needs GCC 14). Moving past this commit needs
-#     --c++-standard=23, a newer Fedora/GCC base, and Ranvier on C++23.
-#   - Since 2026-07-07 Seastar links LTTng-UST by default but its installed
-#     CMake config never tells consumers, so a static Seastar built with it
-#     fails every downstream configure with "LTTng::UST ... target was not
-#     found". Hence --disable-lttng below; Ranvier does not use IO tracing.
-# Bump deliberately, as one tracked change, and rebuild.
-ARG SEASTAR_REF=837ecedbbd8d7d2fbd71be730b7a2248d272a914
+# Pinned Seastar commit: scylladb/seastar master as of 2026-12-15, the commit
+# ScyllaDB itself was using on 2026-12-29. Seastar has no releases, so take the
+# next pin from there too: `git ls-tree HEAD seastar` in scylladb/scylladb.
+#   - Seastar supports C++23 and later, and only the last two major GCC and
+#     Clang releases. A bump may need a newer Fedora.
+#   - --disable-lttng: Ranvier does not use Seastar's IO tracing, and with it
+#     every image would need the LTTng libraries.
+#   - Seastar refuses c-ares 1.34.7 and 1.34.8, which can freeze DNS lookups.
+#     Fedora 44 has 1.34.9 (checked 2026-12-29).
+# Bump deliberately, as one tracked change, in all three Dockerfiles that name
+# it, and rebuild.
+ARG SEASTAR_REF=6a3b5f20214a5f83dd2e47785733bea22af34078
 RUN mkdir seastar && cd seastar && \
     git init -q && \
     git remote add origin https://github.com/scylladb/seastar.git && \
@@ -71,7 +75,7 @@ RUN mkdir seastar && cd seastar && \
     git checkout -q FETCH_HEAD && \
     ./install-dependencies.sh && \
     dnf clean all && \
-    ./configure.py --mode=release --prefix=/usr/local --c++-standard=20 --without-tests --without-apps --without-demos --disable-lttng && \
+    ./configure.py --mode=release --prefix=/usr/local --c++-standard=23 --without-tests --without-apps --without-demos --disable-lttng && \
     ninja -j$(nproc) -C build/release install && \
     cd /tmp && \
     rm -rf seastar && \
@@ -108,7 +112,13 @@ RUN git clone https://github.com/mlc-ai/tokenizers-cpp.git && \
 # Layer 5: Pre-clone opentelemetry-cpp (moderate build time)
 RUN git clone --depth 1 --branch v1.14.2 https://github.com/open-telemetry/opentelemetry-cpp.git /deps/opentelemetry-cpp
 
-# Layer 6: Pre-clone rapidjson (header-only, instant)
-RUN git clone --depth 1 --branch v1.1.0 https://github.com/Tencent/rapidjson.git /deps/rapidjson
+# Layer 6: Pre-clone rapidjson (header-only, instant). Same commit as in
+# CMakeLists.txt, which explains why it is not the 1.1.0 release.
+ARG RAPIDJSON_REF=297637bc0a0f00dc504dbc1a47ebdaa577f8ae19
+RUN mkdir /deps/rapidjson && cd /deps/rapidjson && \
+    git init -q && \
+    git remote add origin https://github.com/Tencent/rapidjson.git && \
+    git fetch -q --depth 1 origin "${RAPIDJSON_REF}" && \
+    git checkout -q FETCH_HEAD
 
 WORKDIR /src

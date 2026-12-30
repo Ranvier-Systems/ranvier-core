@@ -1,11 +1,18 @@
 cmake_minimum_required(VERSION 3.24)
 project(ranvier VERSION 2.5.1)
 
-set(CMAKE_CXX_STANDARD 20)
+# Seastar needs C++23, and supports GCC 15 / Clang 21 or later.
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # FetchContent for external dependencies (fallback when system packages unavailable)
 include(FetchContent)
+
+# CMake 4 refuses projects that ask for a CMake older than 3.5. Two of the pinned
+# dependencies below still do (yaml-cpp 0.8.0 and opentelemetry-cpp 1.14.2), and
+# this lets them configure. It changes nothing for our own targets.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
 # Google Test Configuration
 # Try system package first, fall back to FetchContent
@@ -51,7 +58,7 @@ else()
     FetchContent_Declare(
       abseil-cpp
       GIT_REPOSITORY https://github.com/abseil/abseil-cpp
-      GIT_TAG        20240116.1
+      GIT_TAG        20260107.1
     )
     set(ABSL_PROPAGATE_CXX_STD ON CACHE BOOL "" FORCE)
     set(ABSL_BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -59,10 +66,12 @@ else()
 endif()
 
 # RapidJSON Configuration
+# The last release, 1.1.0, is from 2016 and does not compile with GCC 16, so this
+# is a commit from master. Dockerfile.base clones the same one.
 FetchContent_Declare(
   rapidjson
   GIT_REPOSITORY https://github.com/Tencent/rapidjson
-  GIT_TAG        v1.1.0
+  GIT_TAG        297637bc0a0f00dc504dbc1a47ebdaa577f8ae19  # 2026-10-29
 )
 set(RAPIDJSON_BUILD_DOC OFF CACHE BOOL "" FORCE)
 set(RAPIDJSON_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -102,6 +111,20 @@ if(WITH_TELEMETRY)
     # Provides distributed tracing with Zipkin HTTP export support
     # Note: OTLP export requires protobuf; use WITH_OTLP_HTTP=ON if protobuf is installed
     find_package(Protobuf QUIET)
+    # OpenTelemetry uses this package or target if it exists (json-devel on Fedora).
+    # Left alone, it downloads nlohmann/json 3.11.2 during the build, which CMake 4
+    # refuses to configure.
+    find_package(nlohmann_json QUIET)
+    if(NOT nlohmann_json_FOUND)
+        FetchContent_Declare(
+          nlohmann_json
+          GIT_REPOSITORY https://github.com/nlohmann/json
+          GIT_TAG        v3.12.0
+          GIT_SHALLOW    TRUE
+        )
+        set(JSON_BuildTests OFF CACHE INTERNAL "")
+        FetchContent_MakeAvailable(nlohmann_json)
+    endif()
     FetchContent_Declare(
       opentelemetry-cpp
       GIT_REPOSITORY https://github.com/open-telemetry/opentelemetry-cpp

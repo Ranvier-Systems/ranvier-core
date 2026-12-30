@@ -3,7 +3,7 @@
     "build": {
         "dockerfile": "Dockerfile",
         "args": {
-            "BASE_IMAGE": "ghcr.io/ranvier-systems/ranvier-base:latest"
+            "BASE_IMAGE": "ghcr.io/ranvier-systems/ranvier-base:fedora44"
         }
     },
     "customizations": {
