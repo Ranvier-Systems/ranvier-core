@@ -9,6 +9,12 @@ This test suite validates failure handling and resilience behaviors:
 4. Rate limit: 503 responses with Retry-After when rate limits exceeded
 5a. Stale connection retry: Phase 3.5 detects and retries on fresh connection
 5b. Oversized request: Rejection of request bodies exceeding max size
+6. Oversized headers: 431, or 414 for the URL, above 32 KiB
+7. Conflicting headers: 400 for both Transfer-Encoding and Content-Length
+8. Incomplete body: request dropped if the client disconnects while sending it
+
+Tests 6 to 8 cover rules of Seastar's HTTP server, not of Ranvier's own code.
+They are here so that a Seastar update that changes them does not go unnoticed.
 
 All tests use Docker Compose (docker-compose.test.yml) with a 3-node cluster
 and mock backends, following the same pattern as the existing happy-path suites.
@@ -27,6 +33,7 @@ Requirements:
 """
 
 import concurrent.futures
+import json
 import os
 import socket
 import subprocess
@@ -34,6 +41,7 @@ import sys
 import time
 import unittest
 import urllib.parse
+import uuid
 from typing import Dict, Optional, Tuple
 
 try:
@@ -53,10 +61,13 @@ from conftest import (
     REQUEST_TIMEOUT,
     docker_network_connect,
     docker_network_disconnect,
+    find_request_by_id,
     get_compose_cmd,
     get_docker_network_name,
     get_metric_value,
+    metric_is_registered,
     send_chat_request as _conftest_send_chat_request,
+    sum_metric_by_substring,
 )
 
 
@@ -84,6 +95,60 @@ def send_chat_request(
     if status == 0:
         status = -1
     return status, body, headers
+
+
+# A chat request that any version would forward to a backend if it accepted the
+# headers around it. That is what makes a missing refusal visible.
+RAW_CHAT_BODY = json.dumps({
+    "model": "test-model",
+    "messages": [{"role": "user", "content": "raw request"}],
+    "stream": True,
+}).encode()
+
+
+def raw_chat_request(
+    request_id: str,
+    headers: Dict[str, str],
+    body: bytes = RAW_CHAT_BODY,
+    query: str = "",
+) -> bytes:
+    """Build a chat request as bytes, exactly as given.
+
+    ``requests`` corrects or refuses the malformed requests these tests need.
+    """
+    lines = [
+        f"POST /v1/chat/completions{query} HTTP/1.1",
+        f"Host: {urllib.parse.urlparse(NODES['node1']['api']).netloc}",
+        "Content-Type: application/json",
+        f"X-Request-ID: {request_id}",
+        "Connection: close",
+    ] + [f"{name}: {value}" for name, value in headers.items()]
+    return "\r\n".join(lines).encode() + b"\r\n\r\n" + body
+
+
+def open_raw_connection(timeout: float = REQUEST_TIMEOUT) -> socket.socket:
+    """Open a plain connection to node 1's API port."""
+    url = urllib.parse.urlparse(NODES["node1"]["api"])
+    return socket.create_connection((url.hostname, url.port), timeout=timeout)
+
+
+def exchange_raw(data: bytes) -> bytes:
+    """Send ``data`` to node 1 and return its reply, read until it disconnects.
+
+    Raises ``socket.timeout`` if the node keeps the connection open.
+    """
+    reply = b""
+    with open_raw_connection() as sock:
+        try:
+            sock.sendall(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # refused before all of it was sent; the reply can still be read
+        try:
+            while chunk := sock.recv(64 * 1024):
+                reply += chunk
+        except ConnectionResetError:
+            pass  # also a disconnect
+    return reply
 
 
 # =============================================================================
@@ -889,6 +954,131 @@ class NegativePathTest(ClusterTestCase):
 
         print("  PASSED: Server handles oversized requests gracefully")
 
+    # =========================================================================
+    # Tests 6-8: Requests that Seastar's HTTP server refuses or drops
+    # =========================================================================
+
+    # Seastar's limit for the request line and headers together
+    # (http_server::set_request_size_limit). Ranvier leaves it at the default.
+    REQUEST_HEAD_LIMIT = 32 * 1024
+
+    def _assert_refused(self, reply: bytes, status: int, request_id: str):
+        """The reply is one error with ``status``, and no backend got the request."""
+        status_line = reply.split(b"\r\n", 1)[0].decode(errors="replace")
+        print(f"    Reply: {status_line!r}")
+        self.assertTrue(
+            status_line.startswith(f"HTTP/1.1 {status} "),
+            f"Expected {status}, got {status_line!r}",
+        )
+        self.assertEqual(reply.count(b"HTTP/1.1 "), 1, f"More than one reply: {reply[:500]!r}")
+        self._assert_still_serving()
+        self.assertIsNone(
+            find_request_by_id(request_id)[0], "The refused request reached a backend",
+        )
+
+    def _assert_still_serving(self):
+        """Node 1 answers a normal request."""
+        for _ in range(5):
+            status, _, _ = send_chat_request(NODES["node1"]["api"], "still serving?", timeout=10)
+            if status == 200:
+                return
+            time.sleep(1)
+        self.fail(f"Node 1 no longer answers normal requests (last status: {status})")
+
+    def test_06_oversized_request_line_and_headers(self):
+        """A request line and headers above 32 KiB are refused, and just below it accepted."""
+        print("\nTest: Oversized request line and headers")
+
+        def padded(request_id: str, head_size: int, in_url: bool) -> bytes:
+            """A request whose request line and headers are ``head_size`` bytes."""
+            def build(padding: str) -> bytes:
+                headers = {"Content-Length": str(len(RAW_CHAT_BODY))}
+                if in_url:
+                    return raw_chat_request(request_id, headers, query=f"?pad={padding}")
+                return raw_chat_request(request_id, {**headers, "X-Padding": padding})
+
+            missing = head_size - (len(build("")) - len(RAW_CHAT_BODY))
+            return build("a" * missing)
+
+        below = self.REQUEST_HEAD_LIMIT - 1024
+        above = self.REQUEST_HEAD_LIMIT + 1024
+
+        print(f"  {below} bytes...")
+        request_id = f"head-below-{uuid.uuid4()}"
+        reply = exchange_raw(padded(request_id, below, in_url=False))
+        self.assertTrue(
+            reply.startswith(b"HTTP/1.1 200 "),
+            f"{below} bytes are within the limit, but got {reply[:200]!r}",
+        )
+        self.assertIsNotNone(find_request_by_id(request_id)[0], "No backend got the request")
+
+        for where, in_url, status in (("headers", False, 431), ("URL", True, 414)):
+            with self.subTest(where=where):
+                print(f"  {above} bytes, most of them in the {where}...")
+                request_id = f"head-above-{uuid.uuid4()}"
+                reply = exchange_raw(padded(request_id, above, in_url))
+                self._assert_refused(reply, status, request_id)
+
+    def test_07_conflicting_length_headers(self):
+        """A request with both Transfer-Encoding and Content-Length gets 400.
+
+        The two can disagree about where the body ends. If Ranvier and a proxy in
+        front of it choose differently, a second request can be hidden in the body.
+        Here they agree, so only the rule itself can be the reason for a refusal.
+        """
+        print("\nTest: Both Transfer-Encoding and Content-Length")
+
+        body = b"%x\r\n%s\r\n0\r\n\r\n" % (len(RAW_CHAT_BODY), RAW_CHAT_BODY)
+        request_id = f"conflicting-length-{uuid.uuid4()}"
+        reply = exchange_raw(raw_chat_request(
+            request_id,
+            {"Transfer-Encoding": "chunked", "Content-Length": str(len(body))},
+            body,
+        ))
+        self._assert_refused(reply, 400, request_id)
+
+    def test_08_client_disconnects_before_the_body_is_complete(self):
+        """A request whose body never arrives in full is dropped, not handled.
+
+        The part that does arrive is valid JSON, so nothing else could stop it from
+        being forwarded.
+        """
+        print("\nTest: Client disconnects before the body is complete")
+
+        metrics_url = NODES["node1"]["metrics"]
+        read_errors = "seastar_httpd_read_errors"
+        self.assertTrue(
+            metric_is_registered(metrics_url, read_errors), f"{read_errors} is missing",
+        )
+
+        cases = (
+            ("Content-Length", {"Content-Length": str(len(RAW_CHAT_BODY) + 100)}, RAW_CHAT_BODY),
+            # The final "0" chunk is missing.
+            ("chunked", {"Transfer-Encoding": "chunked"},
+             b"%x\r\n%s\r\n" % (len(RAW_CHAT_BODY), RAW_CHAT_BODY)),
+        )
+        for encoding, headers, body in cases:
+            with self.subTest(encoding=encoding):
+                request_id = f"incomplete-body-{uuid.uuid4()}"
+                errors_before = sum_metric_by_substring(metrics_url, read_errors)
+                with open_raw_connection() as sock:
+                    sock.sendall(raw_chat_request(request_id, headers, body))
+
+                # Seastar counts the request as a read error when it drops it.
+                errors = errors_before
+                deadline = time.monotonic() + 10
+                while errors <= errors_before and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                    errors = sum_metric_by_substring(metrics_url, read_errors)
+                print(f"  {encoding}: {read_errors} went from "
+                      f"{errors_before:.0f} to {errors:.0f}")
+
+                self._assert_still_serving()
+                self.assertIsNone(
+                    find_request_by_id(request_id)[0], "The incomplete request reached a backend",
+                )
+                self.assertGreater(errors, errors_before, "The request was not dropped")
+
 # =============================================================================
 # Main
 # =============================================================================
@@ -905,6 +1095,7 @@ def main():
     print("  - Rate limiting enforcement")
     print("  - Stale pooled connection retry")
     print("  - Oversized request rejection")
+    print("  - Oversized headers, conflicting lengths and incomplete bodies")
     print("")
 
     # Check if docker compose is available

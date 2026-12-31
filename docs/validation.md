@@ -285,7 +285,7 @@ that verify distributed behavior using a Docker Compose cluster.
 | `test_cluster.py` | Gossip, peer discovery, route propagation | 7 | ~45s |
 | `test_prefix_routing.py` | Prefix caching core value proposition | 8 | ~40s |
 | `test_graceful_shutdown.py` | Shutdown lifecycle guards | 6 | ~30s |
-| `test_negative_paths.py` | Failure handling and resilience | 5 | ~110s |
+| `test_negative_paths.py` | Failure handling and resilience | 9 | ~120s |
 
 ### Running Integration Tests
 
@@ -331,6 +331,8 @@ make integration-down
 - Config reload rejection for invalid YAML (old config preserved)
 - Rate limiting enforcement with 503 + Retry-After responses
 - Oversized/malformed request body handling without crash
+- Rules of Seastar's HTTP server: 32 KiB limit for the request line and headers, 400 for both
+  `Transfer-Encoding` and `Content-Length`, incomplete requests dropped
 
 ### Related Documentation
 

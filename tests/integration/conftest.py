@@ -669,6 +669,23 @@ def send_chat_request(
     return 0, "Max retries exceeded", {}
 
 
+def find_request_by_id(
+    request_id: str,
+) -> Tuple[Optional[int], Optional[Dict[str, object]]]:
+    """Look up a request by its ``X-Request-ID`` in both mock backends' logs.
+
+    Returns ``(backend_id, entry)``, or ``(None, None)`` if neither backend
+    received it.  Ranvier forwards the client's ``X-Request-ID``.
+    """
+    for backend_id, port in MOCK_BACKEND_PORTS.items():
+        resp = requests.get(f"http://{DOCKER_HOST}:{port}/debug/requests", timeout=5)
+        resp.raise_for_status()
+        for entry in resp.json():
+            if entry.get("headers", {}).get("X-Request-ID") == request_id:
+                return backend_id, entry
+    return None, None
+
+
 def extract_backend_id(
     response_text: str, headers: Optional[Dict[str, str]] = None
 ) -> Optional[int]:
