@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ranvier VERSION 2.5.1)
+project(ranvier VERSION 2.6.0)
 
 # Seastar needs C++23, and supports GCC 15 / Clang 21 or later.
 set(CMAKE_CXX_STANDARD 23)
