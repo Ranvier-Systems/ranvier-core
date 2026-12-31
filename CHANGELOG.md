@@ -6,26 +6,61 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-31
+
+The images move from Fedora 39 to Fedora 44, and Seastar is updated from July to December 2026.
+Ranvier itself has no new features. **Recommended for everyone who runs the published images**,
+because Fedora 39 has had no security updates since November 2024.
+
+### Upgrade notes
+
+**From 2.5.x there is no configuration to change.** Routing, Ranvier's own error responses, and the
+gossip and SQLite formats are the same. Check these:
+
+- **Very long URLs and headers:** a request line and headers of more than 32 KiB together are refused,
+  with 414 or 431. There was no limit before, and there is no setting to raise it. Prompts are in the
+  request body, so they do not count.
+- **Proxies in front of Ranvier:** a request with both `Transfer-Encoding` and `Content-Length` gets
+  400. Accepting both can let a request be hidden inside another one.
+- **Clients that disconnect while sending:** if the request body has not arrived in full, the request
+  is dropped. Before, the part that had arrived was handled as if it were complete.
+- **Finding these requests:** Seastar refuses or drops them before they reach Ranvier's code, so they
+  are missing from Ranvier's own metrics and logs. The dropped ones are counted in
+  `seastar_httpd_read_errors`, together with other read errors.
+- **Gossip certificates signed with SHA-1:** if you have gossip TLS on, check your certificates with
+  `openssl x509 -in <file> -noout -text | grep "Signature Algorithm"`. Fedora 44's OpenSSL no longer
+  trusts SHA-1 signatures, so nodes with such certificates would not accept each other.
+- **Building from source:** you need C++23, so GCC 15 or Clang 21, or newer. If you build with your own
+  base image, build it again from `Dockerfile.base` first.
+
+From 2.5.0, read the 2.5.1 upgrade notes too. From 2.4.x, also the 2.5.0 ones, and from 2.3.x or older
+the 2.4.0 ones.
+
 ### Changed
 
-- **The images are now built on Fedora 44** instead of Fedora 39, which stopped getting updates in
-  November 2024. Building from source needs C++23: GCC 15 or Clang 21, or newer.
-- **Seastar is updated from July 2026 to 15 December 2026.** Clients may notice three differences in how
-  it reads requests:
-  - A request line and headers of more than 32 KiB together are refused, with 414 or 431. There was no
-    limit before.
-  - A request with both `Transfer-Encoding` and `Content-Length` gets 400. Accepting both can let a
-    request be hidden inside another one.
-  - If the client disconnects halfway through a request body, the request is dropped. Before, the part
-    that had arrived was handled as if it were complete.
+- The images are built on and run on Fedora 44, with GCC 16.
+- Seastar is updated to the commit of 15 December 2026 that ScyllaDB was using. The three changes to
+  how requests are read, described above, come from this update.
 - RapidJSON is updated from the 1.1.0 release of 2016 to a commit of October 2026, because 1.1.0 does not
   compile with GCC 16.
 - Workflows and `Dockerfile.production.fast` now use the base image `ranvier-base:fedora44` instead of
-  `:latest`. If you build with your own base image, build it again from `Dockerfile.base` first.
+  `:latest`.
 
 ### Added
 
 - `seastar_httpd_tls_handshake_errors`, a counter from Seastar for failed TLS handshakes with clients.
+
+### Measurement status
+
+- **Not re-run on GPU hardware.** The note in 2.4.0 about the published time-to-first-token figures
+  still applies.
+- **Checked in CI on the merged code (amd64):** all unit, sanitizer, fuzz, integration and Endpoint
+  Picker tests passed. The benchmark had a P50 of 5 ms and a P99 of 22 ms; the P99 of the 16 runs
+  before it was between 8 and 29 ms.
+- **On arm64,** the unit tests and the streaming integration test passed on a developer's machine. CI
+  builds the arm64 image but does not test it.
+- **Not covered by a test:** the three request changes and the SHA-1 one. They come from reading
+  Seastar's source and comparing the default OpenSSL policy of the two Fedora versions.
 
 ## [2.5.1] - 2026-12-29
 
