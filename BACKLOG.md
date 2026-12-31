@@ -320,7 +320,7 @@ Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
 
 - [x] **Migrate the Seastar pin past the C++20 retirement (2026-09-09)**
   _Done:_ 2026-12-29, released in 2.6.0. The images moved from Fedora 39 to 44 (GCC 16, Clang 22), the code from C++20 to C++23, and Seastar from `837ecedb` (2026-07-16) to `6a3b5f20` (2026-12-15), the commit ScyllaDB was using.
-  _Verified:_ on `def84ee`, the unit, sanitizer, fuzz, GIE EPP, integration and benchmark workflows passed on GitHub with the new base image. `Dockerfile.production`, which no workflow builds, passed a full local build and `test_streaming.py`. The same workflows passed again on `main` after the merge (`f6b8da5`).
+  _Verified:_ on `def84ee`, the unit, sanitizer, fuzz, GIE EPP, integration and benchmark workflows passed on GitHub with the new base image. `Dockerfile.production`, which no workflow builds, passed a full local build and `test_streaming.py`. The same workflows passed again on `main` after the merge (`f6b8da5`). The three changes to how requests are read, listed in the 2.6.0 upgrade notes, are covered by tests 6 to 8 in `test_negative_paths.py`.
   _Decisions:_ Fedora 44 and not 45, because 45 has protobuf 6 while its gRPC still uses protobuf 3. `--disable-lttng` stays: upstream has fixed the export (`Seastar_LTTNG`), but Ranvier does not use IO tracing. `src/http_chunked_flush.cpp` stays, because Seastar's chunked sink still ignores `flush()`.
   _Location:_ `Dockerfile*`, `CMakeLists.txt`, `.github/workflows/`, `src/application.cpp`, `src/api_listener.cpp`
 
