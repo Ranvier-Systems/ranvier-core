@@ -335,6 +335,19 @@ inline StaleRetryDecision should_retry_stale_connection(
     return {true, "empty response on pooled connection"};
 }
 
+// Whether a request that could not be sent, because the backend had closed the
+// connection, may be sent again on a new one. Only if the connection came from the
+// pool: backends close idle connections (vLLM after 5 seconds) and the pool does not
+// notice. The backend never got the complete request, so it can't have processed it.
+//
+// Pure function — no side effects, no Seastar dependency.
+inline bool should_resend_on_fresh_connection(
+    bool reused_connection,
+    uint32_t stale_retry_attempt,
+    uint32_t max_stale_retries) {
+    return reused_connection && stale_retry_attempt < max_stale_retries;
+}
+
 // ---------------------------------------------------------------------------
 // Client Status
 // ---------------------------------------------------------------------------

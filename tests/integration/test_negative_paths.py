@@ -834,6 +834,42 @@ class NegativePathTest(ClusterTestCase):
             if status != 200:
                 print(f"  Warning: Post-stale-test request returned {status}")
 
+    def test_05aa_large_request_on_idle_closed_connection(self):
+        """A backend closes idle connections (vLLM after 5 s) and Ranvier's pool does not
+        notice. A small request then gets an empty reply, but a large one already fails
+        while it is being sent. Both must be repeated on a new connection."""
+        node1_api = NODES["node1"]["api"]
+        node1_metrics = NODES["node1"]["metrics"]
+        backends = [f"http://{DOCKER_HOST}:21434", f"http://{DOCKER_HOST}:21435"]
+        close_hdr = {"Connection": "close"}
+        large = "word " * 20000  # 100 KB
+        rounds, per_round = 3, 8
+
+        def set_keepalive(query):
+            for url in backends:
+                r = requests.post(f"{url}/admin/keepalive?{query}", timeout=5, headers=close_hdr)
+                self.assertEqual(r.status_code, 200)
+
+        set_keepalive("enabled=1&idle_ms=500")
+        try:
+            before = get_metric_value(node1_metrics, "stale_connection_retries") or 0
+            statuses = []
+            for r in range(rounds):
+                for i in range(per_round):
+                    status, body, _ = send_chat_request(
+                        node1_api, f"idle-{r}-{i} {large}", timeout=15)
+                    statuses.append(status)
+                    if status == 200:
+                        self.assertIn("[DONE]", body)
+                time.sleep(1.5)  # the backends close every pooled connection
+            retries = (get_metric_value(node1_metrics, "stale_connection_retries") or 0) - before
+            print(f"  statuses: {statuses}, stale_connection_retries delta: {retries}")
+
+            self.assertEqual(statuses, [200] * (rounds * per_round))
+            self.assertGreater(retries, 0, "no request met a closed pooled connection")
+        finally:
+            set_keepalive("enabled=0")
+
     # =========================================================================
     # Test 5b: Oversized Request Body
     # =========================================================================

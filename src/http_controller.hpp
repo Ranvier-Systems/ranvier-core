@@ -165,6 +165,7 @@ struct ProxyContext {
     size_t bytes_written_to_client = 0;   // Total bytes written to client output stream
     uint32_t chunks_received = 0;         // Chunks received from backend
     uint32_t stale_retry_attempt = 0;     // Number of stale connection retries attempted
+    bool send_hit_stale_connection = false;  // The send failed on a pooled connection; it can be repeated
 
     // Cost estimation (populated before routing)
     uint64_t estimated_input_tokens = 0;   // Heuristic: content chars / 4
@@ -739,6 +740,10 @@ private:
     // Send HTTP request to backend
     // Returns true on success, false on failure (sets appropriate ctx flags)
     seastar::future<bool> send_backend_request(ProxyContext* ctx, ConnectionBundle* bundle);
+
+    // Replace a pooled connection that the backend had closed, and send the request
+    // again. Returns false, with a ctx flag set, if that fails too.
+    seastar::future<bool> resend_on_fresh_connection(ProxyContext* ctx, ConnectionBundle* bundle);
 
     // Read the backend's response: read loop, parsing, route learning, and client
     // writes. With a null client_out, stops at the first body bytes and leaves
