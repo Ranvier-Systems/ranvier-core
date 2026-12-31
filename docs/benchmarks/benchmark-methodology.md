@@ -222,6 +222,16 @@ Instead of synthetic prompts, you can benchmark with real conversation data usin
 ./scripts/bench.sh --compare --prompt-file data/prompts.jsonl --duration 10m --users 10
 ```
 
+**Conversations need `--prompt-sampling replay`:**
+```bash
+./scripts/bench.sh --compare --warmup --duration 10m --users 20 \
+  --prompt-file tests/integration/data/lmsys/lmsys_10k_shared_prefix.jsonl --prompt-sampling replay
+```
+By default each request is the last user turn of a randomly picked line. That line's earlier turns were
+never sent, so their cache can't be reused, and chat data shows no benefit from prefix routing whatever
+the router does. With `replay` each user plays one conversation after another, turn by turn, with the
+recorded replies as history. The report then shows first turns and follow-ups separately.
+
 **Supported formats:**
 - **OpenAI:** `{"messages": [{"role": "system", "content": "..."}, {"role": "user", "content": "..."}]}`
 - **ShareGPT:** `{"conversations": [{"from": "human", "value": "..."}, {"from": "gpt", "value": "..."}]}`
@@ -253,7 +263,7 @@ python3 tests/integration/prompt_loader.py prefixes data/prompts.jsonl
 | Prompts per prefix | 100+ | <10 |
 | System message presence | Yes | No |
 
-**Important:** The benchmark tracks cache hits based on **system messages only** (the shared prefix). Multi-turn conversation history is unique per conversation and doesn't contribute to cache hits.
+**Important:** Route consistency is tracked by **system message only** (the shared prefix), except with `--prompt-sampling replay`, where it is tracked per conversation. The KV-cache figures come from vLLM and cover everything it had cached.
 
 **Included test files:**
 ```bash
@@ -696,6 +706,15 @@ Expected XLarge TTFT improvement: 50-60%+.
 
 ---
 
+## Failed Requests
+
+`bench.sh` marks an arm `FAILED` and stops when more than 1% of its requests failed or stayed incomplete
+(`--max-bad-rate PCT`). Latency percentiles leave such requests out, so arms with many of them can't be
+compared. Each arm's `benchmark.log` ends with the reasons, and the comparison also shows Ranvier's own
+count (`http_requests_failed`). `results_parser.py` refuses arms that are marked `FAILED`.
+
+---
+
 ## Validation Checklist
 
 ### Pre-Benchmark Checks
@@ -1117,7 +1136,7 @@ coredumpctl debug <pid>  # Opens in gdb
 
 ## Client-Side Tokenization
 
-The benchmark supports client-side tokenization, which pre-tokenizes prompts in the locust client and sends `prompt_token_ids` in requests. This bypasses ranvier's local tokenization.
+The benchmark supports client-side tokenization, which pre-tokenizes prompts in the locust client and sends `prompt_token_ids` in requests. This bypasses ranvier's local tokenization. vLLM 0.15.1 ignores the field and tokenizes the prompt text itself.
 
 ### When to Use
 

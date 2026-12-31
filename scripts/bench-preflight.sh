@@ -67,11 +67,12 @@ done
 section "3. Parser and scrape unit tests"
 TESTS=(tests/integration/test_prom_scrape.py tests/integration/test_results_real_log.py
        tests/integration/test_results_prometheus.py tests/integration/test_results_aggregate.py
-       tests/integration/test_results_manifest.py)
+       tests/integration/test_results_manifest.py tests/integration/test_results_failures.py
+       tests/integration/test_prompt_loader.py)
 if python3 -c "import pytest" 2>/dev/null; then
     if out=$(python3 -m pytest -q "${TESTS[@]}" 2>&1); then ok "$(echo "$out" | tail -1)"; else bad "pytest failed:"; echo "$out" | tail -15; fi
 else
-    warn "pytest not installed on this host (pip install pytest) — skipping the 61 parser tests"
+    warn "pytest not installed on this host (pip install pytest) — skipping the parser and prompt loader tests"
 fi
 
 # -----------------------------------------------------------------------------

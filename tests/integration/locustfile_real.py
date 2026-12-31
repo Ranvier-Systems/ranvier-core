@@ -60,7 +60,11 @@ Environment Variables:
 
     Custom Prompt File Configuration:
         PROMPT_FILE           - Path to JSONL file containing prompts (optional)
-        PROMPT_SAMPLING       - Sampling strategy: "random" (default), "sequential", "weighted"
+        PROMPT_SAMPLING       - "random" (default), "sequential" or "weighted": every request is
+                                the last user turn of one line, independent of the others.
+                                "replay": each user plays whole conversations, one request per
+                                user turn, with the recorded replies as history. Use this for
+                                multi-turn chat data, where later turns can reuse the KV cache.
 
         Supported prompt file formats:
         - ShareGPT: {"conversations": [{"from": "human", "value": "..."}, {"from": "gpt", "value": "..."}]}
@@ -91,9 +95,8 @@ Environment Variables:
                                   1. Uses /v1/completions endpoint (instead of /v1/chat/completions)
                                   2. Pre-tokenizes prompts and sends prompt_token_ids
                                   3. Ranvier uses client tokens for routing (no server tokenization)
-                                  4. vLLM skips tokenization (uses prompt_token_ids directly)
-                                  This provides maximum efficiency by eliminating all tokenization
-                                  on both Ranvier and vLLM.
+                                  4. vLLM ignores prompt_token_ids and tokenizes the prompt text
+                                     itself, so this saves work on Ranvier only
         TOKENIZER_PATH          - Path to tokenizer JSON file (default: assets/gpt2.json)
                                   If file doesn't exist, falls back to loading from VLLM_MODEL
         CHAT_TEMPLATE_FORMAT    - Chat template format for tokenization (default: none)
@@ -157,12 +160,14 @@ import logging
 import os
 import random
 import re
+import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 from threading import Lock
 
+import gevent
 import requests
 from requests.exceptions import ReadTimeout, ConnectTimeout, Timeout
 from locust import HttpUser, task, between, constant_pacing, events
@@ -608,51 +613,42 @@ def _canonical_routing_mode(mode: Optional[str]) -> Optional[str]:
 
 
 def verify_routing_mode_matches() -> Tuple[bool, Optional[str]]:
-    """Verify that the server's actual routing mode matches BENCHMARK_MODE.
+    """Compare every node's X-Routing-Mode response header with BENCHMARK_MODE.
 
-    Makes a probe request to check the X-Routing-Mode response header.
-    Returns (matches, actual_mode) tuple.
+    Returns (matches, actual_mode). A node that does not answer or sends no such
+    header can't be judged, which is only logged.
     """
-    if not RANVIER_NODES:
-        logger.warning("No Ranvier nodes configured, skipping routing mode verification")
-        return True, None
+    actual_mode = None
+    for node_url in RANVIER_NODES:
+        try:
+            resp = requests.post(f"{node_url}/v1/chat/completions", timeout=30, json={
+                "model": os.environ.get("VLLM_MODEL", "default"),
+                "messages": [{"role": "user", "content": "routing mode check"}],
+                "max_tokens": 1,
+                "stream": False,
+            })
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"Could not verify the routing mode of {node_url}: {e}")
+            continue
 
-    probe_url = f"{RANVIER_NODES[0]}/v1/chat/completions"
-    probe_payload = {
-        "model": "probe",
-        "messages": [{"role": "user", "content": "routing mode check"}],
-        "max_tokens": 1,
-        "stream": False
-    }
-
-    try:
-        # Use a short timeout - we just need the headers, not a full response
-        # The request may fail (no backends), but we'll still get headers
-        resp = requests.post(probe_url, json=probe_payload, timeout=5)
-        actual_mode = resp.headers.get("X-Routing-Mode")
-
-        if actual_mode is None:
-            logger.warning("Server did not return X-Routing-Mode header - "
-                          "ensure Ranvier is updated with header support")
-            return True, None  # Can't verify, assume OK
-
-        if _canonical_routing_mode(actual_mode) != _canonical_routing_mode(BENCHMARK_MODE):
+        mode = resp.headers.get("X-Routing-Mode")
+        if mode is None:
+            logger.warning(f"{node_url} did not return an X-Routing-Mode header (HTTP {resp.status_code})")
+            continue
+        actual_mode = mode
+        if _canonical_routing_mode(mode) != _canonical_routing_mode(BENCHMARK_MODE):
             logger.error("=" * 70)
             logger.error("ROUTING MODE MISMATCH DETECTED!")
+            logger.error(f"  Node: {node_url}")
             logger.error(f"  BENCHMARK_MODE (client label): {BENCHMARK_MODE}")
-            logger.error(f"  X-Routing-Mode (server actual): {actual_mode}")
-            logger.error("")
-            logger.error("Your benchmark results will be mislabeled!")
+            logger.error(f"  X-Routing-Mode (server actual): {mode}")
             logger.error("Fix: Set RANVIER_ROUTING_MODE=%s before starting the server", BENCHMARK_MODE)
             logger.error("=" * 70)
-            return False, actual_mode
+            return False, mode
 
+    if actual_mode is not None:
         logger.info(f"Routing mode verified: server is running in '{actual_mode}' mode")
-        return True, actual_mode
-
-    except requests.exceptions.RequestException as e:
-        logger.warning(f"Could not verify routing mode (probe request failed): {e}")
-        return True, None  # Can't verify, assume OK
+    return True, actual_mode
 
 
 # Prompt distribution: "mixed", "short", "medium", "long", "large-prefix", "stress", "file"
@@ -662,11 +658,15 @@ PROMPT_DISTRIBUTION = os.environ.get("PROMPT_DISTRIBUTION", "stress")
 # Path to JSONL file containing prompts (ShareGPT, OpenAI messages, or simple format)
 PROMPT_FILE = os.environ.get("PROMPT_FILE", "")
 
-# Prompt sampling strategy: "random", "sequential", "weighted"
+# Prompt sampling strategy: "random", "sequential", "weighted", "replay"
 # - random: randomly sample from loaded prompts
 # - sequential: cycle through prompts in order
 # - weighted: sample weighted by estimated token count (favor longer prompts)
-PROMPT_SAMPLING = os.environ.get("PROMPT_SAMPLING", "random")
+# - replay: each user plays whole conversations, one request per user turn
+PROMPT_SAMPLING = os.environ.get("PROMPT_SAMPLING", "random").lower()
+if PROMPT_SAMPLING not in ("random", "sequential", "weighted", "replay"):
+    raise ValueError(f"PROMPT_SAMPLING={PROMPT_SAMPLING!r}: use random, sequential, weighted or replay")
+REPLAY_CONVERSATIONS = bool(PROMPT_FILE) and PROMPT_SAMPLING == "replay"
 
 # Large prefix configuration
 LARGE_PREFIX_MIN_TOKENS = int(os.environ.get("LARGE_PREFIX_MIN_TOKENS", "2000"))
@@ -731,6 +731,8 @@ SHARED_PREFIX_RATIO = float(os.environ.get("SHARED_PREFIX_RATIO", "0.9"))
 
 # Configurable thresholds
 P99_LATENCY_THRESHOLD_MS = float(os.environ.get("P99_LATENCY_THRESHOLD_MS", "5000"))
+# Failed requests are missing from the latencies, so above this share they mislead
+MAX_BAD_REQUEST_RATE_PCT = float(os.environ.get("MAX_BAD_REQUEST_RATE_PCT", "1"))
 
 # Maximum time to wait for a streaming response to complete (seconds)
 # After this timeout, the request is aborted and recorded as a timeout error
@@ -2247,7 +2249,11 @@ def load_prompts_from_file(file_path: str) -> Tuple[int, int, Dict[str, int]]:
     if _prompt_loader is None:
         _prompt_loader = PromptLoader(
             shared_prefix_ratio=SHARED_PREFIX_RATIO,
-            sampling=PROMPT_SAMPLING
+            sampling=PROMPT_SAMPLING,
+            seed=PREFIX_SEED,
+            # A warm-up must not send the conversations that the main run starts with,
+            # or the first turns of the main run would find them cached.
+            reverse_replay=os.environ.get("BENCH_PHASE", "") == "warmup",
         )
 
     if _prompt_loader.is_loaded:
@@ -2278,6 +2284,17 @@ def get_file_prompt() -> Optional[Tuple[List[dict], str, int]]:
         return None
 
     return _prompt_loader.get_prompt()
+
+
+def replay_turns():
+    """Endless requests for one user in replay mode, conversation after conversation.
+
+    Yields (messages, conversation id, estimated_tokens, turn), with turn from 1.
+    """
+    while _file_prompts:
+        conversation, turns = _prompt_loader.next_conversation()
+        for turn, (messages, estimated_tokens) in enumerate(turns, 1):
+            yield messages, conversation, estimated_tokens, turn
 
 
 def get_file_prompt_stats() -> Dict[str, any]:
@@ -2543,6 +2560,61 @@ def initialize_large_prefixes():
     logger.info(f"Large prefix generation complete")
 
 
+def _count_backend_tokens(text: str) -> Optional[Tuple[int, int]]:
+    """(tokens, the model's limit) from vLLM's /tokenize, or None if it can't say."""
+    for backend in BACKENDS:
+        try:
+            resp = requests.post(
+                f"http://{backend['ip']}:{backend['port']}/tokenize", timeout=30,
+                json={"model": os.environ.get("VLLM_MODEL", "default"), "prompt": text})
+            reply = resp.json() if resp.status_code == 200 else {}
+            if reply.get("count") and reply.get("max_model_len"):
+                return reply["count"], reply["max_model_len"]
+        except (requests.exceptions.RequestException, ValueError):
+            pass
+    return None
+
+
+# Room for the question and the chat template around a prefix
+PROMPT_OVERHEAD_TOKENS = 200
+
+
+def fit_prefixes_to_model(prefixes: List[Tuple[str, int]]) -> None:
+    """Shorten prefixes that leave no room for a reply. vLLM refuses those with a 400.
+
+    Sizes are only estimated from the text's length, and the real count can be 16%
+    higher. The same tokenizer cuts the same prefix in every arm.
+    """
+    longest = max(prefixes, key=lambda p: len(p[0]), default=None)
+    if longest is None:
+        return
+    counted = _count_backend_tokens(longest[0])
+    if counted is None:
+        logger.warning("No backend answered /tokenize: prompts are not checked against the model's limit")
+        return
+    limit = counted[1] - MAX_OUTPUT_TOKENS - PROMPT_OVERHEAD_TOKENS
+    if limit <= 0:
+        logger.error(f"The model's limit of {counted[1]} tokens leaves no room for a prompt "
+                     f"and {MAX_OUTPUT_TOKENS} output tokens")
+        return
+
+    shortened = 0
+    for i, (text, _) in enumerate(prefixes):
+        if len(text) < 2 * limit:  # code, the densest text here, has over 2.5 characters per token
+            continue
+        original = text
+        while True:
+            counted = _count_backend_tokens(text)
+            if counted is None or counted[0] <= limit:
+                break
+            text = text[:int(len(text) * limit / counted[0] * 0.99)]
+        if text is not original:
+            prefixes[i] = (text, estimate_tokens(text))
+            shortened += 1
+            logger.info(f"  Prefix {i}: cut from {len(original)} to {len(text)} characters")
+    logger.info(f"Prompt sizes checked: {shortened} of {len(prefixes)} prefixes cut to {limit} tokens")
+
+
 def get_prefix_size_bucket(token_count: int) -> str:
     """Get the size bucket for a given token count."""
     for bucket_name, min_tokens, max_tokens in PREFIX_SIZE_BUCKETS:
@@ -2629,10 +2701,16 @@ class RequestMetrics:
     routing_mode: str = "unknown"
     prefix_size_bucket: str = "unknown"
     estimated_prefix_tokens: int = 0
+    # Position in a replayed conversation, from 1. 0 when not replaying.
+    turn: int = 0
     # Track whether we received HTTP 200 to distinguish incomplete vs failed
     got_http_ok: bool = False
     # Sub-category for incomplete requests: streaming_timeout, read_timeout, no_data, connection_reset
     incomplete_reason: Optional[str] = None
+    # Set when the request did not end in a complete reply: "HTTP 502", "error event", ...
+    failure: Optional[str] = None
+    # Average time per output token after the first one
+    tpot_ms: Optional[float] = None
 
 
 @dataclass
@@ -2640,8 +2718,11 @@ class BenchmarkStats:
     """Aggregated benchmark statistics."""
     total_requests: int = 0
     successful_requests: int = 0
-    failed_requests: int = 0      # Actual errors (non-2xx, parse errors, timeouts)
-    incomplete_requests: int = 0  # Got HTTP 200 but terminated before TTFT recorded
+    failed_requests: int = 0      # An error status, an error event in the stream, or no connection
+    incomplete_requests: int = 0  # Got HTTP 200, but the reply never finished
+    broke_after_first_token: int = 0  # Those of the two above that had begun to answer
+    killed_in_flight: int = 0     # Still running when --stop-timeout ended; not in total_requests
+    failure_reasons: Dict[str, int] = field(default_factory=lambda: defaultdict(int))
     incomplete_streaming_timeout: int = 0  # STREAMING_TIMEOUT hit during iter_lines()
     incomplete_read_timeout: int = 0       # ReadTimeout during iter_lines() after HTTP 200
     incomplete_no_data: int = 0            # iter_lines() ended normally but no data: line
@@ -2660,16 +2741,29 @@ class BenchmarkStats:
     ttft_cache_hit: List[float] = field(default_factory=list)
     ttft_cache_miss: List[float] = field(default_factory=list)
 
+    # Replayed conversations only. A first turn has nothing to reuse, so its TTFT
+    # would hide what routing does for the later ones.
+    ttft_first_turn: List[float] = field(default_factory=list)
+    ttft_followup: List[float] = field(default_factory=list)
+    followups_same_backend: int = 0
+    followups_other_backend: int = 0
+
     # vLLM prefix-cache counters differenced over the run (None when the
     # backends do not expose vllm:prefix_cache_{hits,queries}).
     kv_prefix_cache_hits: Optional[float] = None
     kv_prefix_cache_queries: Optional[float] = None
     kv_prefix_cache_backends_scraped: int = 0
+    # Per finished request, so waiting in the queue is not counted
+    kv_request_prompt_tokens: Optional[float] = None
+    kv_request_computed_tokens: Optional[float] = None
 
     # Token throughput
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     total_generation_time_s: float = 0.0
+    tpot_all: List[float] = field(default_factory=list)
+    first_request_at: Optional[float] = None
+    last_reply_at: Optional[float] = None
 
     # Routing tracking: prefix_hash -> backend_id
     prefix_to_backend: Dict[str, str] = field(default_factory=dict)
@@ -2687,12 +2781,15 @@ class BenchmarkStats:
         """Record metrics from a completed request."""
         with self._lock:
             self.total_requests += 1
+            self.last_reply_at = time.perf_counter()
 
-            if metrics.ttft_ms is None:
-                # Distinguish between actual failures and incomplete requests
-                # Incomplete: got HTTP 200 but stream was interrupted before TTFT
-                # Failed: HTTP error, connection timeout, or other actual error
-                if metrics.got_http_ok:
+            if metrics.failure is not None or metrics.ttft_ms is None:
+                # Incomplete: got HTTP 200, but the stream was cut off
+                # Failed: an error, whether as a status or as an event in the stream
+                self.failure_reasons[metrics.failure or "no reply"] += 1
+                if metrics.ttft_ms is not None:
+                    self.broke_after_first_token += 1
+                if metrics.incomplete_reason is not None:
                     self.incomplete_requests += 1
                     # Sub-categorize by reason
                     reason = metrics.incomplete_reason
@@ -2710,11 +2807,23 @@ class BenchmarkStats:
 
             self.successful_requests += 1
             self.ttft_all.append(metrics.ttft_ms)
+            if metrics.turn == 1:
+                self.ttft_first_turn.append(metrics.ttft_ms)
+            elif metrics.turn > 1:
+                self.ttft_followup.append(metrics.ttft_ms)
+                previous = self.prefix_to_backend.get(metrics.prompt_prefix_hash)
+                if previous is not None and metrics.backend_id is not None:
+                    if previous == metrics.backend_id:
+                        self.followups_same_backend += 1
+                    else:
+                        self.followups_other_backend += 1
             self.total_prompt_tokens += metrics.prompt_tokens
             self.total_completion_tokens += metrics.completion_tokens
 
             if metrics.total_time_ms:
                 self.total_generation_time_s += metrics.total_time_ms / 1000.0
+            if metrics.tpot_ms is not None:
+                self.tpot_all.append(metrics.tpot_ms)
 
             # Track by prefix size bucket
             bucket = metrics.prefix_size_bucket
@@ -2771,6 +2880,13 @@ class BenchmarkStats:
             kv_hit_rate = None
             if self.kv_prefix_cache_queries:
                 kv_hit_rate = (self.kv_prefix_cache_hits or 0.0) / self.kv_prefix_cache_queries * 100
+            kv_cached_pct = None
+            kv_lookups = None
+            if self.kv_request_prompt_tokens:
+                kv_cached_pct = (1 - (self.kv_request_computed_tokens or 0.0)
+                                 / self.kv_request_prompt_tokens) * 100
+                if self.kv_prefix_cache_queries:
+                    kv_lookups = self.kv_prefix_cache_queries / self.kv_request_prompt_tokens
 
             ttft_hit_p50 = self._percentile(self.ttft_cache_hit, 0.50)
             ttft_hit_p99 = self._percentile(self.ttft_cache_hit, 0.99)
@@ -2780,6 +2896,15 @@ class BenchmarkStats:
             tokens_per_sec = 0.0
             if self.total_generation_time_s > 0:
                 tokens_per_sec = self.total_completion_tokens / self.total_generation_time_s
+
+            output_tokens_per_sec = None
+            if self.first_request_at is not None and self.last_reply_at is not None:
+                elapsed = self.last_reply_at - self.first_request_at
+                if elapsed > 0:
+                    output_tokens_per_sec = self.total_completion_tokens / elapsed
+
+            bad = self.failed_requests + self.incomplete_requests
+            bad_rate_pct = bad / self.total_requests * 100 if self.total_requests else 0.0
 
             # Calculate incomplete rate (percentage of requests that were incomplete)
             incomplete_rate_pct = 0.0
@@ -2796,6 +2921,10 @@ class BenchmarkStats:
                 "incomplete_no_data": self.incomplete_no_data,
                 "incomplete_connection_reset": self.incomplete_connection_reset,
                 "incomplete_rate_pct": incomplete_rate_pct,
+                "bad_request_rate_pct": bad_rate_pct,  # failed + incomplete
+                "broke_after_first_token": self.broke_after_first_token,
+                "killed_in_flight": self.killed_in_flight,
+                "failure_reasons": dict(self.failure_reasons),
                 # Exact overall TTFT percentiles from raw samples.
                 "ttft_p50_ms": ttft_p50,
                 "ttft_p90_ms": ttft_p90,
@@ -2811,6 +2940,11 @@ class BenchmarkStats:
                 "kv_prefix_cache_hits": self.kv_prefix_cache_hits,
                 "kv_prefix_cache_queries": self.kv_prefix_cache_queries,
                 "kv_prefix_cache_backends_scraped": self.kv_prefix_cache_backends_scraped,
+                # Share of the finished requests' prompt tokens that came from the cache. The rate
+                # above looks a waiting request up again on every scheduling attempt, which
+                # kv_lookups_per_prompt_token shows (1.0 = once).
+                "kv_prompt_tokens_cached_pct": kv_cached_pct,
+                "kv_lookups_per_prompt_token": kv_lookups,
                 "ttft_cache_hit_p50_ms": ttft_hit_p50,
                 "ttft_cache_hit_p99_ms": ttft_hit_p99,
                 "ttft_cache_miss_p50_ms": ttft_miss_p50,
@@ -2818,9 +2952,28 @@ class BenchmarkStats:
                 "ttft_improvement_pct": self._calculate_improvement(ttft_miss_p50, ttft_hit_p50),
                 "total_prompt_tokens": self.total_prompt_tokens,
                 "total_completion_tokens": self.total_completion_tokens,
+                # Average over requests of tokens / total time, first-token wait included
                 "tokens_per_second": tokens_per_sec,
+                # All users together, over the run's wall time
+                "output_tokens_per_second": output_tokens_per_sec,
+                "tpot_p50_ms": self._percentile(self.tpot_all, 0.50),
+                "tpot_p99_ms": self._percentile(self.tpot_all, 0.99),
                 "unique_prefixes": len(self.prefix_to_backend),
             }
+
+            if self.ttft_first_turn or self.ttft_followup:
+                placed = self.followups_same_backend + self.followups_other_backend
+                summary["conversation_stats"] = {
+                    "first_turns": len(self.ttft_first_turn),
+                    "first_turn_ttft_p50_ms": self._percentile(self.ttft_first_turn, 0.50),
+                    "first_turn_ttft_p99_ms": self._percentile(self.ttft_first_turn, 0.99),
+                    "followups": len(self.ttft_followup),
+                    "followup_ttft_p50_ms": self._percentile(self.ttft_followup, 0.50),
+                    "followup_ttft_p99_ms": self._percentile(self.ttft_followup, 0.99),
+                    "followups_same_backend_pct":
+                        self.followups_same_backend / placed * 100 if placed else None,
+                    "repeated_conversations": _prompt_loader.replay_wrapped,
+                }
 
             # Add per-bucket statistics for large-prefix stress testing
             if self.ttft_by_bucket:
@@ -3193,18 +3346,19 @@ def get_prefix_boundary_stats() -> dict:
     return stats
 
 
-def register_backends_on_all_nodes():
-    """Register backends on all Ranvier nodes."""
+def register_backends_on_all_nodes() -> int:
+    """Register backends on all Ranvier nodes. Returns how many registrations failed."""
     global _backends_registered
     if _backends_registered:
-        return
+        return 0
 
     if SKIP_BACKEND_REGISTRATION:
         logger.info("Skipping backend registration (SKIP_BACKEND_REGISTRATION=true)")
         logger.info("Ensure backends are already registered via admin API or curl")
         _backends_registered = True
-        return
+        return 0
 
+    failed = 0
     logger.info("Registering backends on all Ranvier nodes...")
     logger.info(f"Backends to register: {BACKENDS}")
 
@@ -3246,15 +3400,18 @@ def register_backends_on_all_nodes():
                                 f"{kv_status}; this node routes on probabilistic residency"
                             )
                 else:
+                    failed += 1
                     logger.warning(
                         f"Failed to register backend {backend['id']} on {node_url}: "
                         f"{resp.status_code} - {resp.text}"
                     )
             except requests.exceptions.RequestException as e:
+                failed += 1
                 logger.error(f"Error registering backend {backend['id']} on {node_url}: {e}")
 
     _backends_registered = True
-    logger.info("Backend registration complete")
+    logger.info(f"Backend registration complete ({failed} failed)")
+    return failed
 
 
 # vLLM exposes prefix-cache counters (token-level) on its own /metrics. Names
@@ -3262,7 +3419,10 @@ def register_backends_on_all_nodes():
 # builds omit it. Backends without either (mock, Ollama) are skipped.
 _VLLM_PREFIX_CACHE_HITS = ("vllm:prefix_cache_hits_total", "vllm:prefix_cache_hits")
 _VLLM_PREFIX_CACHE_QUERIES = ("vllm:prefix_cache_queries_total", "vllm:prefix_cache_queries")
-_initial_kv_prefix_cache: Dict[int, Tuple[float, float]] = {}
+# Observed once per finished request
+_VLLM_REQUEST_PROMPT_TOKENS = ("vllm:request_prompt_tokens_sum",)
+_VLLM_REQUEST_COMPUTED_TOKENS = ("vllm:request_prefill_kv_computed_tokens_sum",)
+_initial_kv_prefix_cache: Dict[int, Tuple[float, ...]] = {}
 
 
 def _first_present_metric(text: str, names: Tuple[str, ...]) -> Optional[float]:
@@ -3273,9 +3433,10 @@ def _first_present_metric(text: str, names: Tuple[str, ...]) -> Optional[float]:
     return None
 
 
-def scrape_backend_prefix_cache() -> Dict[int, Tuple[float, float]]:
-    """(hits, queries) token counters per backend id, from each backend's /metrics."""
-    counters: Dict[int, Tuple[float, float]] = {}
+def scrape_backend_prefix_cache() -> Dict[int, Tuple[float, ...]]:
+    """(hits, queries, request prompt tokens, request computed tokens) per backend id,
+    from each backend's /metrics. The last two are NaN where the backend has none."""
+    counters: Dict[int, Tuple[float, ...]] = {}
     for backend in BACKENDS:
         text = _fetch_metrics_text(f"http://{backend['ip']}:{backend['port']}")
         if text is None:
@@ -3284,7 +3445,11 @@ def scrape_backend_prefix_cache() -> Dict[int, Tuple[float, float]]:
         queries = _first_present_metric(text, _VLLM_PREFIX_CACHE_QUERIES)
         if hits is None or queries is None:
             continue
-        counters[backend["id"]] = (hits, queries)
+        prompt = _first_present_metric(text, _VLLM_REQUEST_PROMPT_TOKENS)
+        computed = _first_present_metric(text, _VLLM_REQUEST_COMPUTED_TOKENS)
+        if prompt is None or computed is None:
+            prompt = computed = float("nan")
+        counters[backend["id"]] = (hits, queries, prompt, computed)
     return counters
 
 
@@ -3298,22 +3463,18 @@ def capture_initial_kv_prefix_cache():
         logger.info("KV prefix-cache counters not exposed by backends; real hit rate will be unavailable")
 
 
-def kv_prefix_cache_delta() -> Tuple[Optional[float], Optional[float], int]:
-    """(hits, queries, backends) accumulated since capture_initial_kv_prefix_cache()."""
+def kv_prefix_cache_delta() -> Tuple[Optional[Tuple[float, ...]], int]:
+    """The four counters' growth since capture_initial_kv_prefix_cache(), summed over
+    the backends, and how many backends that is."""
     final = scrape_backend_prefix_cache()
-    hits = queries = 0.0
-    scraped = 0
-    for backend_id, (final_hits, final_queries) in final.items():
-        start_hits, start_queries = _initial_kv_prefix_cache.get(backend_id, (0.0, 0.0))
-        if final_hits < start_hits or final_queries < start_queries:
+    totals = [0.0] * 4
+    for backend_id, end in final.items():
+        start = _initial_kv_prefix_cache.get(backend_id, (0.0,) * 4)
+        if any(e < b for e, b in zip(end, start)):
             # Counter reset (backend restarted mid-run): the delta is the final value.
-            start_hits = start_queries = 0.0
-        hits += final_hits - start_hits
-        queries += final_queries - start_queries
-        scraped += 1
-    if scraped == 0:
-        return None, None, 0
-    return hits, queries, scraped
+            start = (0.0,) * 4
+        totals = [t + e - b for t, e, b in zip(totals, end, start)]
+    return (tuple(totals) if final else None), len(final)
 
 
 def capture_initial_sync_errors():
@@ -3425,6 +3586,19 @@ def get_backend_from_response(headers: dict) -> Optional[str]:
 # ============================================================================
 # Prompt Generation
 # ============================================================================
+
+# How Ranvier and vLLM report an error once a 200 has been sent
+ERROR_EVENT_PREFIXES = ('data: {"error"', 'data: {"object":"error"')
+
+_failure_examples: Dict[str, int] = defaultdict(int)
+
+
+def log_failure_example(reason: str, body: str) -> None:
+    """Log what the server said, for the first three failures of each kind."""
+    _failure_examples[reason] += 1
+    if _failure_examples[reason] <= 3:
+        logger.warning(f"{reason}: {body[:300]!r}")
+
 
 def generate_prompt() -> Tuple[List[dict], str, int]:
     """Generate a prompt based on configured distribution.
@@ -3687,6 +3861,16 @@ def _generate_churn_prompt() -> Tuple[List[dict], str, int]:
 # Event Handlers
 # ============================================================================
 
+def abort_run(reason: str) -> None:
+    """End the process before any load is sent. Without a stats block bench.sh marks the
+    arm as failed; an exception here would only be logged by Locust."""
+    logger.error(f"BENCHMARK ABORTED: {reason}")
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(3)
+
+
 @events.test_start.add_listener
 def on_test_start(environment, **kwargs):
     """Called when the test starts."""
@@ -3771,9 +3955,7 @@ def on_test_start(environment, **kwargs):
             logger.info(f"  Prefix groups: {stats['prefix_groups']}")
             logger.info(f"  Token stats: avg={stats['avg_tokens']}, min={stats['min_tokens']}, max={stats['max_tokens']}")
         else:
-            logger.warning(f"  No prompts loaded from file - will use fallback generation")
-            if dist == "file":
-                logger.warning(f"  PROMPT_DISTRIBUTION=file but no prompts available!")
+            abort_run(f"no usable prompts in {PROMPT_FILE}")
 
     logger.info("=" * 70)
 
@@ -3781,10 +3963,10 @@ def on_test_start(environment, **kwargs):
     # This allows bypassing ranvier's tokenization for benchmarking
     if _init_client_tokenizer():
         logger.info("Client-side tokenization ENABLED")
-        logger.info("  Endpoint: /v1/completions (supports prompt_token_ids)")
+        logger.info("  Endpoint: /v1/completions")
         logger.info("  Chat template: %s", _chat_template_format)
         logger.info("  Ranvier: uses client tokens for routing (bypasses local tokenization)")
-        logger.info("  vLLM: skips tokenization (uses prompt_token_ids directly)")
+        logger.info("  vLLM: tokenizes the prompt text itself (it ignores prompt_token_ids)")
         logger.info("  Prefix hints: prefix_token_count sent for system messages")
     else:
         client_tokenize = os.environ.get("CLIENT_TOKENIZE", "false").lower() in ("true", "1", "yes")
@@ -3802,8 +3984,16 @@ def on_test_start(environment, **kwargs):
     if dist == "churn":
         initialize_churn_universe()
 
+    if dist in ["large_prefix", "stress"]:
+        fit_prefixes_to_model(_large_prefixes)
+    elif dist == "churn":
+        fit_prefixes_to_model(_churn_prefixes)
+
     # Register backends
-    register_backends_on_all_nodes()
+    failed_registrations = register_backends_on_all_nodes()
+    if failed_registrations:
+        abort_run(f"{failed_registrations} backend registrations failed: the nodes would "
+                  "not route over the same backends")
 
     # Wait for backends to be ready
     logger.info("Waiting for backends to warm up...")
@@ -3812,8 +4002,7 @@ def on_test_start(environment, **kwargs):
     # Verify routing mode matches expectations (catches BENCHMARK_MODE vs RANVIER_ROUTING_MODE mismatch)
     mode_matches, actual_mode = verify_routing_mode_matches()
     if not mode_matches:
-        # Continue anyway but results will be clearly marked as potentially invalid
-        logger.warning("Proceeding despite routing mode mismatch - results may be unreliable!")
+        abort_run(f"a node runs in '{actual_mode}' mode, not in '{BENCHMARK_MODE}'")
 
     # Capture initial sync errors
     capture_initial_sync_errors()
@@ -3833,9 +4022,12 @@ def on_test_stop(environment, **kwargs):
     logger.info("=" * 70)
 
     # Real KV-cache signal from the backends, differenced over the run.
-    kv_hits, kv_queries, kv_backends = kv_prefix_cache_delta()
-    _benchmark_stats.kv_prefix_cache_hits = kv_hits
-    _benchmark_stats.kv_prefix_cache_queries = kv_queries
+    kv_totals, kv_backends = kv_prefix_cache_delta()
+    if kv_totals is not None:
+        _benchmark_stats.kv_prefix_cache_hits, _benchmark_stats.kv_prefix_cache_queries = kv_totals[:2]
+        if kv_totals[2] == kv_totals[2]:  # not NaN
+            _benchmark_stats.kv_request_prompt_tokens = kv_totals[2]
+            _benchmark_stats.kv_request_computed_tokens = kv_totals[3]
     _benchmark_stats.kv_prefix_cache_backends_scraped = kv_backends
 
     # Get aggregated stats
@@ -3854,6 +4046,13 @@ def on_test_stop(environment, **kwargs):
         logger.info(f"  KV Prefix-Cache Hit Rate: {kv_rate:.1f}% "
                     f"({summary['kv_prefix_cache_hits']:.0f}/{summary['kv_prefix_cache_queries']:.0f} tokens "
                     f"across {summary['kv_prefix_cache_backends_scraped']} backends)")
+        cached_pct = summary["kv_prompt_tokens_cached_pct"]
+        if cached_pct is not None:
+            logger.info(f"  Prompt tokens served from the cache: {cached_pct:.1f}% (finished requests)")
+            lookups = summary["kv_lookups_per_prompt_token"]
+            if lookups and lookups > 1.05:
+                logger.warning(f"  Each prompt token was looked up {lookups:.1f} times, because vLLM looks a "
+                               "waiting request up again on every attempt. Use the finished-request figure.")
     else:
         logger.info("KV Prefix-Cache Hit Rate: unavailable (backends expose no vllm:prefix_cache_* counters)")
 
@@ -3923,10 +4122,29 @@ def on_test_stop(environment, **kwargs):
             logger.info(f"  XLarge Prefix (4000-8000 tokens) TTFT Improvement: {xlarge_stats['ttft_improvement_pct']:.1f}%")
 
     # Print throughput
+    conversations = summary.get("conversation_stats")
+    if conversations:
+        def ms(value):
+            return f"{value:.1f}ms" if value is not None else "N/A"
+        logger.info("\nReplayed conversations:")
+        logger.info(f"  First turns: {conversations['first_turns']}, TTFT "
+                    f"P50 {ms(conversations['first_turn_ttft_p50_ms'])}, P99 {ms(conversations['first_turn_ttft_p99_ms'])}")
+        logger.info(f"  Follow-ups:  {conversations['followups']}, TTFT "
+                    f"P50 {ms(conversations['followup_ttft_p50_ms'])}, P99 {ms(conversations['followup_ttft_p99_ms'])}")
+        if conversations["followups_same_backend_pct"] is not None:
+            logger.info(f"  Follow-ups sent to the previous turn's backend: {conversations['followups_same_backend_pct']:.1f}%")
+        if conversations["repeated_conversations"]:
+            logger.warning("  The file ran out and conversations were repeated: use a larger file or fewer requests")
+
     logger.info(f"\nThroughput:")
     logger.info(f"  Total Prompt Tokens: {summary['total_prompt_tokens']}")
     logger.info(f"  Total Completion Tokens: {summary['total_completion_tokens']}")
-    logger.info(f"  Tokens/Second: {summary['tokens_per_second']:.1f}")
+    if summary['output_tokens_per_second'] is not None:
+        logger.info(f"  Output tokens/s, all users together: {summary['output_tokens_per_second']:.1f}")
+    logger.info(f"  Output tokens/s per request, first-token wait included: {summary['tokens_per_second']:.1f}")
+    if summary['tpot_p50_ms'] is not None:
+        logger.info(f"  Time per output token after the first: "
+                    f"P50 {summary['tpot_p50_ms']:.2f}ms, P99 {summary['tpot_p99_ms']:.2f}ms")
 
     # Print request statistics
     logger.info(f"\nRequest Statistics:")
@@ -3946,26 +4164,14 @@ def on_test_stop(environment, **kwargs):
                          - summary['incomplete_connection_reset'])
         if uncategorized > 0:
             logger.info(f"    Uncategorized:     {uncategorized}")
-
-    # Warn if incomplete rate is high (>10%)
-    incomplete_rate = summary.get('incomplete_rate_pct', 0)
-    if incomplete_rate > 10:
-        reasons = {
-            "streaming timeout": summary['incomplete_streaming_timeout'],
-            "read timeout": summary['incomplete_read_timeout'],
-            "no data received": summary['incomplete_no_data'],
-            "connection reset": summary['incomplete_connection_reset'],
-        }
-        dominant = max(reasons, key=reasons.get) if any(reasons.values()) else "unknown"
-        dominant_count = reasons.get(dominant, 0)
-        dominant_pct = (dominant_count / summary['incomplete_requests'] * 100
-                        if summary['incomplete_requests'] > 0 else 0)
-        logger.warning(
-            f"High incomplete rate ({incomplete_rate:.1f}%): "
-            f"{summary['incomplete_requests']} requests terminated before TTFT. "
-            f"Dominant reason: {dominant} ({dominant_pct:.0f}%). "
-            "Consider reducing --users or increasing --stop-timeout."
-        )
+    if summary['failure_reasons']:
+        logger.info("  Why requests failed or stayed incomplete:")
+        for reason, count in sorted(summary['failure_reasons'].items(), key=lambda kv: -kv[1]):
+            logger.info(f"    {reason}: {count}")
+        logger.info(f"    (of these, broken off after the first token: {summary['broke_after_first_token']})")
+    if summary['killed_in_flight'] > 0:
+        logger.warning(f"  {summary['killed_in_flight']} requests were still running at the end and are in "
+                       "none of these numbers. Raise --stop-timeout.")
 
     # Print Ranvier internal latency breakdown (P50/P99)
     latency_breakdown = get_ranvier_latency_breakdown()
@@ -4062,17 +4268,22 @@ def on_test_stop(environment, **kwargs):
     logger.info("=" * 70)
     validation_passed = True
 
-    # Check P99 TTFT (use overall TTFT from Locust stats)
-    stats = environment.stats
-    ttft_stats = stats.get("TTFT (Time To First Token)", "GET")
-
-    if ttft_stats and ttft_stats.num_requests > 0:
-        p99_latency = ttft_stats.get_response_time_percentile(0.99)
-        if p99_latency is not None and p99_latency > P99_LATENCY_THRESHOLD_MS:
+    p99_latency = summary["ttft_p99_ms"]
+    if p99_latency is not None:
+        if p99_latency > P99_LATENCY_THRESHOLD_MS:
             validation_passed = False
             logger.error(f"FAIL: P99 TTFT {p99_latency:.1f}ms exceeds {P99_LATENCY_THRESHOLD_MS}ms threshold")
         else:
             logger.info(f"PASS: P99 TTFT {p99_latency:.1f}ms within threshold")
+
+    bad_rate = summary["bad_request_rate_pct"]
+    if summary["successful_requests"] == 0:
+        validation_passed = False
+        logger.error("FAIL: no request succeeded")
+    elif bad_rate > MAX_BAD_REQUEST_RATE_PCT:
+        validation_passed = False
+        logger.error(f"FAIL: {bad_rate:.1f}% of the requests failed or stayed incomplete "
+                     f"(limit {MAX_BAD_REQUEST_RATE_PCT}%). The latencies leave them out.")
 
     if not sync_passed:
         validation_passed = False
@@ -4113,6 +4324,7 @@ class RealBackendUser(HttpUser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._request_count = 0
+        self._replay = replay_turns() if REPLAY_CONVERSATIONS else None
         self._user_agent = None
         if SIMULATE_AGENTS:
             if AGENT_DISTRIBUTION == "realistic":
@@ -4130,7 +4342,11 @@ class RealBackendUser(HttpUser):
         target_url = RANVIER_NODES[node_index]
 
         # Generate prompt (now returns token count for stress testing)
-        messages, prefix_hash, estimated_tokens = generate_prompt()
+        turn = 0
+        if self._replay is not None:
+            messages, prefix_hash, estimated_tokens, turn = next(self._replay)
+        else:
+            messages, prefix_hash, estimated_tokens = generate_prompt()
 
         # Determine prefix size bucket for metrics tracking
         prefix_size_bucket = get_prefix_size_bucket(estimated_tokens)
@@ -4176,10 +4392,15 @@ class RealBackendUser(HttpUser):
             routing_mode=BENCHMARK_MODE,
             prefix_size_bucket=prefix_size_bucket,
             estimated_prefix_tokens=estimated_tokens,
+            turn=turn,
         )
 
         start_time = time.perf_counter()
+        if _benchmark_stats.first_request_at is None:
+            _benchmark_stats.first_request_at = start_time
         ttft = None
+        last_event_ms = None
+        finished = False
         response_text = ""
 
         try:
@@ -4227,6 +4448,8 @@ class RealBackendUser(HttpUser):
                     # metrics.backend_id remains None
 
             if resp.status_code != 200:
+                metrics.failure = f"HTTP {resp.status_code}"
+                log_failure_example(metrics.failure, resp.text)
                 events.request.fire(
                     request_type="POST",
                     name=f"{endpoint} (node{node_index + 1})",
@@ -4259,23 +4482,37 @@ class RealBackendUser(HttpUser):
                     decoded = line.decode("utf-8")
                     response_text += decoded + "\n"
 
+                    if decoded == "data: [DONE]":
+                        finished = True
+                        break
+                    if decoded.startswith(ERROR_EVENT_PREFIXES):
+                        metrics.failure = "error event in the stream"
+                        log_failure_example(metrics.failure, decoded)
+                        break
                     if decoded.startswith("data: "):
+                        last_event_ms = (time.perf_counter() - start_time) * 1000
                         if ttft is None:
-                            ttft = (time.perf_counter() - start_time) * 1000
-
-                        if decoded == "data: [DONE]":
-                            break
+                            ttft = last_event_ms
 
             total_time = (time.perf_counter() - start_time) * 1000
+            metrics.ttft_ms = ttft
 
             # Handle streaming timeout as an error
             if stream_timed_out:
+                metrics.failure = f"streaming timeout after {STREAMING_TIMEOUT_SECONDS}s"
+            elif metrics.failure is None and (ttft is None or not finished):
+                # The reply ended early: vLLM closes every stream with a [DONE]
+                metrics.incomplete_reason = "no_data" if ttft is None else "connection_reset"
+                metrics.failure = "no events in the reply" if ttft is None else "cut off after the first token"
+                log_failure_example(metrics.failure, response_text)
+
+            if metrics.failure is not None:
                 events.request.fire(
                     request_type="POST",
                     name=f"{endpoint} (node{node_index + 1})",
                     response_time=total_time,
                     response_length=len(response_text),
-                    exception=Exception(f"Streaming timeout after {STREAMING_TIMEOUT_SECONDS}s"),
+                    exception=Exception(metrics.failure),
                     context={},
                 )
                 _benchmark_stats.record_request(metrics)
@@ -4285,12 +4522,9 @@ class RealBackendUser(HttpUser):
             prompt_tokens, completion_tokens = parse_sse_usage(response_text)
             metrics.prompt_tokens = prompt_tokens
             metrics.completion_tokens = completion_tokens
-            metrics.ttft_ms = ttft
             metrics.total_time_ms = total_time
-
-            # Sub-categorize incomplete: iter_lines() ended without any data: line
-            if ttft is None and not stream_timed_out:
-                metrics.incomplete_reason = "no_data"
+            if completion_tokens > 1 and ttft is not None:
+                metrics.tpot_ms = (last_event_ms - ttft) / (completion_tokens - 1)
 
             # Record to global stats
             _benchmark_stats.record_request(metrics)
@@ -4331,8 +4565,7 @@ class RealBackendUser(HttpUser):
 
         except ReadTimeout as e:
             total_time = (time.perf_counter() - start_time) * 1000
-            if metrics.got_http_ok:
-                metrics.incomplete_reason = "read_timeout"
+            metrics.failure = "read timeout"
             error_msg = f"Socket read timeout after {READ_TIMEOUT_SECONDS}s - vLLM may be overloaded or unresponsive"
             events.request.fire(
                 request_type="POST",
@@ -4346,6 +4579,7 @@ class RealBackendUser(HttpUser):
             logger.warning(f"Request to node{node_index + 1} failed: {error_msg}")
         except ConnectTimeout as e:
             total_time = (time.perf_counter() - start_time) * 1000
+            metrics.failure = "connection timeout"
             error_msg = f"Connection timeout after {CONNECT_TIMEOUT_SECONDS}s - Ranvier node may be down"
             events.request.fire(
                 request_type="POST",
@@ -4357,10 +4591,17 @@ class RealBackendUser(HttpUser):
             )
             _benchmark_stats.record_request(metrics)
             logger.warning(f"Request to node{node_index + 1} failed: {error_msg}")
+        except gevent.GreenletExit:
+            _benchmark_stats.killed_in_flight += 1
+            raise
         except Exception as e:
             total_time = (time.perf_counter() - start_time) * 1000
+            metrics.ttft_ms = ttft
+            # Once the headers have arrived, requests reports a read timeout as a ConnectionError
+            timed_out = "Read timed out" in str(e)
             if metrics.got_http_ok:
-                metrics.incomplete_reason = "connection_reset"
+                metrics.incomplete_reason = "read_timeout" if timed_out else "connection_reset"
+            metrics.failure = "read timeout" if timed_out else f"connection lost ({type(e).__name__})"
             events.request.fire(
                 request_type="POST",
                 name=f"{endpoint} (node{node_index + 1})",
