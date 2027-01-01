@@ -20,16 +20,16 @@ Start Ranvier with Docker:
 
 ```bash
 docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 \
-  ghcr.io/ranvier-systems/ranvier:2.6.0
+  ghcr.io/ranvier-systems/ranvier:2.6.1
 ```
 
-`2.6.0` is the latest release (2026-12-31): it moves the images from Fedora 39, which no longer gets
-security updates, to Fedora 44, and updates Seastar. The `:latest` tag tracks `main`, which carries
-unreleased changes; read [CHANGELOG → Unreleased](CHANGELOG.md#unreleased) before using it.
+`2.6.1` is the latest release (2027-01-01): it fixes requests of more than about 16 KB that failed when
+the backend had closed an idle connection. The `:latest` tag tracks `main`, which carries unreleased
+changes; read [CHANGELOG → Unreleased](CHANGELOG.md#unreleased) before using it.
 
-**Upgrading:** from 2.5.x there is no configuration to change, but a few unusual requests are now
-refused, such as those with more than 32 KiB of URL and headers: [2.6.0 upgrade
-notes](CHANGELOG.md#260---2026-12-31). From 2.5.0, the [2.5.1
+**Upgrading:** from 2.6.0 there is nothing to change. From 2.5.x there is no configuration to change
+either, but a few unusual requests are now refused, such as those with more than 32 KiB of URL and
+headers: [2.6.0 upgrade notes](CHANGELOG.md#260---2026-12-31). From 2.5.0, the [2.5.1
 ones](CHANGELOG.md#251---2026-12-29) also apply. Since 2.5.0, a client that accepts no data for 60
 seconds is disconnected, so from 2.4.x, read the [2.5.0 upgrade
 notes](CHANGELOG.md#250---2026-12-27) too. Since 2.4.0, failed requests return an HTTP error status
@@ -104,9 +104,9 @@ Figures from the superseded February and July 2026 campaigns (such as "58–98% 
 >
 > **Some requests also failed, and the benchmark counted them as very fast answers** (found in December
 > 2026): 20–25% on the 50-prefix set and 4–6% on the fitted set, about the same in both arms. The cause
-> was a Ranvier bug with connections that vLLM had closed. Without those requests every comparison below
-> keeps its direction. The fitted rows change by a few points at most; the 50-prefix 13B rows change
-> more, for example P50 at 30 users from about −20% to −12%.
+> was a Ranvier bug with connections that vLLM had closed, fixed in 2.6.1. Without those requests every
+> comparison below keeps its direction. The fitted rows change by a few points at most; the 50-prefix
+> 13B rows change more, for example P50 at 30 users from about −20% to −12%.
 > [Table and cause](docs/benchmarks/benchmark-results-current.md#correction-of-december-2026-failed-requests).
 > What this section calls timeouts were prompts longer than the model's context, which vLLM refused.
 
@@ -215,7 +215,7 @@ See the [Benchmark Guide](docs/benchmarks/benchmark-guide-8xA100.md) for methodo
 - Ranvier Local: discovery of local backends such as Ollama and LM Studio
 - Kubernetes EndpointSlice discovery and a Helm chart
 
-**Measurement status of 2.6.0:** nothing was re-run on GPU hardware for 2.4.0 or later, and the published TTFT figures include the delay that 2.4.0 removes (see the note under [Benchmark Results](#benchmark-results)). The routing defaults are 2.2.0's, measured on 8×A100 with the 2.2.0 image at three repeats per row. The KV-event stream and replication were measured on CodeLlama-13B with the `llama2` template only, at three repeats. The alignment probe merged after the last GPU session. Endpoint Picker mode, pool roles, Kimi templates, and the stream with any other model have not been exercised on GPU hardware; they are opt-in and ship as experimental. See also the measurement status of [2.4.0](CHANGELOG.md#240---2026-12-27) and [2.3.0](CHANGELOG.md#230---2026-12-26) in the changelog.
+**Measurement status of 2.6.1:** nothing was re-run on GPU hardware for 2.4.0 or later. The published TTFT figures include the delay that 2.4.0 removes and the failed requests that 2.6.1 fixes (see the notes under [Benchmark Results](#benchmark-results)). The routing defaults are 2.2.0's, measured on 8×A100 with the 2.2.0 image at three repeats per row. The KV-event stream and replication were measured on CodeLlama-13B with the `llama2` template only, at three repeats. The alignment probe merged after the last GPU session. Endpoint Picker mode, pool roles, Kimi templates, and the stream with any other model have not been exercised on GPU hardware; they are opt-in and ship as experimental. See also the measurement status of [2.4.0](CHANGELOG.md#240---2026-12-27) and [2.3.0](CHANGELOG.md#230---2026-12-26) in the changelog.
 
 The roadmap that produced 2.0.0 is in [VISION.md](docs/architecture/VISION.md).
 
@@ -328,7 +328,7 @@ Pre-built images are available on GitHub Container Registry (linux/amd64, linux/
 
 ```bash
 # Pull the latest release
-docker pull ghcr.io/ranvier-systems/ranvier:2.6.0
+docker pull ghcr.io/ranvier-systems/ranvier:2.6.1
 
 # Pull whatever is on main (unreleased; see CHANGELOG → Unreleased)
 docker pull ghcr.io/ranvier-systems/ranvier:latest
@@ -337,7 +337,7 @@ docker pull ghcr.io/ranvier-systems/ranvier:latest
 docker pull ghcr.io/ranvier-systems/ranvier:sha-abc1234
 
 # Run with required IPC_LOCK capability
-docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 ghcr.io/ranvier-systems/ranvier:2.6.0
+docker run --cap-add=IPC_LOCK -p 8080:8080 -p 9180:9180 ghcr.io/ranvier-systems/ranvier:2.6.1
 ```
 
 Build from source (optional):
@@ -420,7 +420,7 @@ See [Kubernetes Deployment Guide](docs/deployment/kubernetes.md) for detailed co
 
 ## Project status
 
-- **Latest release:** 2.6.0 (2026-12-31), on the [Releases page](https://github.com/Ranvier-Systems/ranvier-core/releases) and in [CHANGELOG.md](CHANGELOG.md). `main` carries unreleased work.
+- **Latest release:** 2.6.1 (2027-01-01), on the [Releases page](https://github.com/Ranvier-Systems/ranvier-core/releases) and in [CHANGELOG.md](CHANGELOG.md). `main` carries unreleased work.
 - **Maintainer:** one, part-time. Issues and pull requests are welcome; expect a response within a week rather than a day. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Security:** see [SECURITY.md](SECURITY.md) for how to report a vulnerability and for the known hardening gaps. In short: backend connections are not yet encrypted, so terminate TLS in front of Ranvier, and do not expose the metrics/admin port publicly.
 - **Provenance:** a large share of this codebase was written with AI coding agents working under the maintainer's direction and review. Every change goes through the same CI (unit tests, sanitizers, fuzzers) and the Seastar rules in `.dev-context/claude-context.md`, and contributions are held to the same bar whether or not an agent helped write them.

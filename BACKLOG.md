@@ -2509,7 +2509,8 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       send per token costs. The README and `benchmark-results-current.md` carry a note until then.
       The failed requests found on 2026-12-31 (below) are a second reason. Order: one short run to check
       the setup, then `--suite rebaseline`, then `--suite baseline`:
-      `./scripts/bench-runner.sh --suite rebaseline --image ghcr.io/ranvier-systems/ranvier:<version>`.
+      `./scripts/bench-runner.sh --suite rebaseline --image ghcr.io/ranvier-systems/ranvier:2.6.1`
+      (2.6.1 or later; older images fail the large requests).
 - [ ] **[LOW] Offer the flush fix to Seastar.** One line in `http_chunked_data_sink_impl`:
       `future<> flush() override { return _out.flush(); }`. Then drop `src/http_chunked_flush.cpp` at
       the next Seastar bump.
@@ -2599,8 +2600,8 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       February run did. **Expect a small effect:** two thirds of the conversations have one turn; as
       turns they make 19,217 requests, 48% of them follow-ups, with a median reusable history of about
       400 tokens (P90 1,400).
-- [x] **[HIGH] Large requests failed on connections that the backend had closed.** Found 2026-12-31 by the
-      benchmark audit, in the archived October runs. vLLM closes a connection after 5 idle seconds; the
+- [x] **[HIGH] Large requests failed on connections that the backend had closed.** Fixed in 2.6.1; every
+      earlier 2.x release has the bug. Found 2026-12-31 by the benchmark audit, in the archived October runs. vLLM closes a connection after 5 idle seconds; the
       pool keeps it for up to 60. The stale-connection retry covered an empty reply only. A request of
       more than about 16 KB already fails in the send (EPIPE or ECONNRESET), which counted as a backend
       failure: status 502, and a mark against the circuit breaker. In the October runs that hit 20–25% of

@@ -217,7 +217,7 @@ OPTIONS:
                         whatever ranvier:latest exists (and refuses if it predates
                         the newest src/ commit).
     --image REF         Forward bench.sh's --image to every run: benchmark this Ranvier
-                        image, for example ghcr.io/ranvier-systems/ranvier:2.6.0
+                        image, for example ghcr.io/ranvier-systems/ranvier:2.6.1
     --max-bad-rate PCT  Forward bench.sh's --max-bad-rate to every run (default there: 1)
     --allow-stale-image Forward bench.sh's --allow-stale-image to every run: benchmark
                         the existing ranvier:latest although this checkout has newer

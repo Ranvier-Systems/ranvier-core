@@ -860,7 +860,8 @@ class NegativePathTest(ClusterTestCase):
                         node1_api, f"idle-{r}-{i} {large}", timeout=15)
                     statuses.append(status)
                     if status == 200:
-                        self.assertIn("[DONE]", body)
+                        # The whole reply: send_chat_request returns its text only
+                        self.assertRegex(body, r"^Response from backend \S+ $")
                 time.sleep(1.5)  # the backends close every pooled connection
             retries = (get_metric_value(node1_metrics, "stale_connection_retries") or 0) - before
             print(f"  statuses: {statuses}, stale_connection_retries delta: {retries}")

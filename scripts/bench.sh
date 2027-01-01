@@ -415,7 +415,7 @@ EXTERNAL VLLM OPTIONS:
 
 OTHER OPTIONS:
     --image REF         Benchmark this Ranvier image, for example
-                        ghcr.io/ranvier-systems/ranvier:2.6.0 (pulled when missing). The
+                        ghcr.io/ranvier-systems/ranvier:2.6.1 (pulled when missing). The
                         manifest records its id, tags and digest.
     --build-image       Build ranvier:latest from this checkout before running
                         (instead of reusing an existing image or pulling GHCR,
