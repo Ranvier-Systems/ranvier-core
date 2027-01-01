@@ -104,6 +104,7 @@ BACKEND_ID = os.environ.get("BACKEND_ID", "unknown")
 _state_lock = threading.Lock()
 
 _keepalive_enabled = os.environ.get("MOCK_KEEPALIVE", "0") == "1"
+_keepalive_idle_s = None  # close a kept connection after this long without a request
 _latency_ms = max(0, int(os.environ.get("MOCK_LATENCY_MS", "0") or "0"))
 _failure_mode = "none"  # one of VALID_FAILURE_MODES
 _prefix_echo_enabled = os.environ.get("MOCK_PREFIX_ECHO", "0") == "1"
@@ -421,14 +422,21 @@ class MockBackendHandler(BaseHTTPRequestHandler):
     # ---- admin endpoints -----------------------------------------------------
 
     def _handle_admin_keepalive(self):
-        """Toggle keep-alive mode. POST /admin/keepalive?enabled=1|0"""
-        global _keepalive_enabled
+        """Toggle keep-alive mode. POST /admin/keepalive?enabled=1|0[&idle_ms=N]"""
+        global _keepalive_enabled, _keepalive_idle_s
         params = parse_qs(urlparse(self.path).query)
         enabled = params.get("enabled", ["1"])[0] == "1"
+        raw = params.get("idle_ms", ["0"])[0]
+        try:
+            idle_ms = max(0, int(raw))
+        except ValueError:
+            self._send_json(400, {"error": f"invalid idle_ms: {raw!r}"})
+            return
         with _state_lock:
             _keepalive_enabled = enabled
-        print(f"[Backend {BACKEND_ID}] Keep-alive set to: {enabled}", flush=True)
-        self._send_json(200, {"keepalive": enabled})
+            _keepalive_idle_s = idle_ms / 1000.0 if idle_ms else None
+        print(f"[Backend {BACKEND_ID}] Keep-alive set to: {enabled}, idle_ms={idle_ms}", flush=True)
+        self._send_json(200, {"keepalive": enabled, "idle_ms": idle_ms})
 
     def _handle_admin_latency(self):
         """Set per-chunk latency in ms. POST /admin/latency?ms=N"""
@@ -734,6 +742,7 @@ class MockBackendHandler(BaseHTTPRequestHandler):
         # Determine whether to keep the connection open. A reset always closes.
         with _state_lock:
             keepalive = _keepalive_enabled
+            idle_s = _keepalive_idle_s
             reply_bytes = _reply_bytes
 
         # Send streaming response with chunked transfer encoding
@@ -806,6 +815,9 @@ class MockBackendHandler(BaseHTTPRequestHandler):
 
             # End chunked transfer
             self.end_chunked()
+            if keepalive:
+                # Waiting longer than this for the next request closes the connection
+                self.connection.settimeout(idle_s)
         except (BrokenPipeError, ConnectionResetError) as e:
             # Client (or our own reset) tore the connection down mid-stream;
             # nothing left to do but log and exit the handler.

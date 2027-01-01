@@ -31,6 +31,9 @@ These come from real lost benchmark days — see `.dev-context/next-benchmark-ch
 3. **Routing has multiple diversion layers** (prefix affinity, load-aware override, cache-residency override — unified scoring in `src/route_scorer.hpp`). An A/B that toggles one layer while another stays active measures nothing. State explicitly which layers are on in each arm.
 4. **Python/C++ coupling is silent.** If the change touched `router_service.cpp`, `http_controller.cpp`, `request_rewriter.hpp`, or metrics names, verify `.dev-context/claude-locust-sync-map.md` first — drift produces *wrong metrics*, not errors.
 5. **SQLite state is container-local since 2026-09-30.** `docker-compose.benchmark-real.yml` keeps the routing DB on a tmpfs inside each node, so removing the Ranvier containers (which `bench.sh` does per arm) clears it. Before that date the DB sat on the host `/tmp` bind mount, shared by all three nodes and never deleted, so every prefix-mode start replayed the previous run's routes; treat pre-2026-09-30 report dirs accordingly. Still re-register backends and warm up identically per arm.
+6. **Read the failure count before any latency figure.** In October 2026 20–25% of the requests failed and were counted as 2–6 ms answers. `bench.sh` now stops above 1% (`--max-bad-rate`), and the compare output shows Ranvier's own `http_requests_failed` beside the client's count.
+7. **Name the server image.** `--image ghcr.io/ranvier-systems/ranvier:<version>` for a release, `--build-image` for this checkout. Without either, bench.sh uses whatever `ranvier:latest` is on the machine. Check the image id in the manifest or the compare header.
+8. **Chat data needs `--prompt-sampling replay`.** Otherwise each request is one line's last turn, whose earlier turns were never sent.
 
 ## EXPERIMENT DESIGN (A/B discipline)
 
@@ -43,7 +46,7 @@ These come from real lost benchmark days — see `.dev-context/next-benchmark-ch
 
 Key metrics and where they come from:
 - **Cache-hit ratio** — `ranvier_router` metrics (`:9180`); the point of the product. Prefix mode target vs consistent-hash baseline is documented in `docs/internals/prefix-affinity-routing.md` (~81% vs 49%).
-- **TTFT p50/p99** — Locust report. The citable headline is the 2026-07-13 50-prefix re-baseline (`docs/benchmarks/benchmark-results-current.md`, BACKLOG §25): P99 TTFT −13.3% at 8B/20u and −9.1% at 13B/30u, no reliable effect at 13B/20u, +29% regression at 13B/10u. A regression against those medians on the same configuration is a release blocker. The older ~48% / 33–44% figures came from the deprecated 5-prefix workload and are not a baseline.
+- **TTFT p50/p99** — Locust report. The citable figures are the October 2026 matrix in `docs/benchmarks/benchmark-results-current.md`, read together with its December 2026 correction (failed requests) and the note on the delay that 2.4.0 removed. Runs of 2.4.0 or later are therefore not comparable with them in absolute terms. The July 2026 figures and the older ~48% / 33–44% ones are superseded and not a baseline.
 - **Affinity thrashing** — cache-hit oscillation + backend flip-flopping under load; see `.dev-context/investigation-may22-affinity-thrashing-reproduction.md` for the signature.
 - Compare against `tests/integration/benchmark-baseline.json`; results parser: `tests/integration/results_parser.py`.
 

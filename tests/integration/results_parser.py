@@ -50,18 +50,23 @@ from typing import Optional, Dict, Any, List
 # =============================================================================
 # Per-bucket reporting guards
 # =============================================================================
-# TTFT below this floor is treated as a measurement artifact (empty SSE role
-# delta or similar) rather than real model latency. 8B+ LLMs cannot physically
-# produce a first real token this fast.
-TTFT_FLOOR_MS = 100.0
+# A first token this fast is not a model's answer (a fully cached 8B prompt takes
+# 15 ms or more). Until 2026-12 this was 100 ms, which hid real cache hits.
+TTFT_FLOOR_MS = 10.0
 # Buckets with fewer than this many samples do not produce meaningful P50/P99.
 MIN_BUCKET_SAMPLES = 10
 # Below this baseline, an improvement-% computation divides by near-zero and
-# produces nonsense — report it as "baseline too low" instead.
+# produces nonsense, so it is not shown.
 MIN_IMPROVEMENT_DENOMINATOR_MS = 50.0
-# Any improvement beyond this magnitude is always an artifact, never a real
-# performance change. Display as ">cap"/"<-cap" and exclude from pp deltas.
+# Percentages beyond this print as ">+1000%": the exact figure says nothing more.
 IMPROVEMENT_CAP_PCT = 1000.0
+# With more failed or incomplete requests than this, the TTFT percentiles cover
+# only the requests that got through, and no verdict on them counts as reliable.
+# bench.sh and locustfile_real.py use the same default.
+MAX_BAD_REQUEST_RATE_PCT = 1.0
+# vLLM counts a waiting request's tokens again on every scheduling attempt. Above
+# this many lookups per prompt token, its hit rate weighs those requests heavily.
+MAX_KV_LOOKUPS_PER_TOKEN = 1.5
 
 
 # =============================================================================
@@ -103,6 +108,10 @@ class BenchmarkResults:
     kv_prefix_cache_hits: Optional[float] = None
     kv_prefix_cache_queries: Optional[float] = None
     kv_prefix_cache_backends_scraped: Optional[int] = None
+    # Share of prompt tokens served from the cache, each prompt counted once, and
+    # how often vLLM looked each token up (above 1 when requests had to wait).
+    kv_prompt_tokens_cached_pct: Optional[float] = None
+    kv_lookups_per_prompt_token: Optional[float] = None
     ttft_cache_hit_p50_ms: Optional[float] = None
     ttft_cache_hit_p99_ms: Optional[float] = None
     ttft_cache_miss_p50_ms: Optional[float] = None
@@ -112,7 +121,10 @@ class BenchmarkResults:
     # Token throughput (real benchmarks only)
     total_prompt_tokens: Optional[int] = None
     total_completion_tokens: Optional[int] = None
-    tokens_per_second: Optional[float] = None
+    tokens_per_second: Optional[float] = None  # average of each request's own rate
+    output_tokens_per_second: Optional[float] = None  # all requests together
+    tpot_p50_ms: Optional[float] = None  # time per output token after the first
+    tpot_p99_ms: Optional[float] = None
     unique_prefixes: Optional[int] = None
 
     # Ranvier overhead metrics (from Prometheus) - P50/P99 percentiles
@@ -153,6 +165,12 @@ class BenchmarkResults:
     incomplete_requests: int = 0  # Got HTTP 200 but terminated before TTFT recorded
     incomplete_rate_pct: float = 0.0
     failure_rate_pct: float = 0.0
+    # Failed or incomplete requests in percent of all, by the client's count or by
+    # Ranvier's own (http_requests_failed), whichever is higher. The client before
+    # 2026-12 counted Ranvier's error events as fast successes; Ranvier never did.
+    bad_request_rate_pct: Optional[float] = None
+    server_requests_total: Optional[int] = None
+    server_requests_failed: Optional[int] = None
     avg_response_time_ms: Optional[float] = None
     requests_per_sec: float = 0.0
 
@@ -231,6 +249,9 @@ class BenchmarkResults:
     # Effectively 1 before the 3-node scrape fix; surfaced so a partial capture
     # is visible instead of silently undercounting the cluster.
     prometheus_nodes_scraped: Optional[int] = None
+    # True when the counters cover the measured run only (start snapshots of every
+    # node); False when they also cover the warm-up.
+    counters_differenced: Optional[bool] = None
 
     # Validation
     sync_errors: int = 0
@@ -328,6 +349,12 @@ def parse_cache_ttft(content: str) -> Dict[str, Optional[float]]:
     return results
 
 
+# Stats copied from the client's JSON into the field of the same name.
+_PLAIN_JSON_KEYS = ("kv_prompt_tokens_cached_pct", "kv_lookups_per_prompt_token",
+                    "output_tokens_per_second", "tpot_p50_ms", "tpot_p99_ms",
+                    "bad_request_rate_pct")
+
+
 def parse_json_stats(content: str) -> Dict[str, Any]:
     """Parse JSON stats block from locustfile_real.py output."""
     results = {}
@@ -366,7 +393,7 @@ def parse_json_stats(content: str) -> Dict[str, Any]:
         results["ttft_improvement_pct"] = stats.get("ttft_improvement_pct")
         for key in ("ttft_p50_ms", "ttft_p90_ms", "ttft_p95_ms", "ttft_p99_ms",
                     "kv_prefix_cache_hit_rate_pct", "kv_prefix_cache_hits",
-                    "kv_prefix_cache_queries", "kv_prefix_cache_backends_scraped"):
+                    "kv_prefix_cache_queries", "kv_prefix_cache_backends_scraped") + _PLAIN_JSON_KEYS:
             results[key] = stats.get(key)
         results["total_prompt_tokens"] = stats.get("total_prompt_tokens")
         results["total_completion_tokens"] = stats.get("total_completion_tokens")
@@ -662,6 +689,13 @@ def parse_aggregated_stats(content: str) -> Dict[str, Any]:
 _PROM_FALLBACK_RE = re.compile(
     r"^(?:seastar_)?ranvier_routing_load_aware_fallbacks_total(?:\{[^}]*\})?\s+([0-9.eE+-]+)"
 )
+# Every request Ranvier received, and those it could not complete.
+_PROM_HTTP_RES = {
+    "server_requests_total": re.compile(
+        r"^(?:seastar_)?ranvier_http_requests_total(?:\{[^}]*\})?\s+([0-9.eE+-]+)"),
+    "server_requests_failed": re.compile(
+        r"^(?:seastar_)?ranvier_http_requests_failed(?:\{[^}]*\})?\s+([0-9.eE+-]+)"),
+}
 # Cache-residency downgrade counter (#527), verified at router_service.cpp:1742
 # (make_counter "router_residency_route_downgrades_total", "ranvier" group).
 _PROM_RESIDENCY_RE = re.compile(
@@ -745,14 +779,14 @@ def parse_prometheus_dump(prom_path: str) -> Dict[str, Any]:
     cs_sent: Optional[float] = None    # summed across shards
     cs_recv: Optional[float] = None    # summed across shards
     res_cache_size: Optional[float] = None  # max across shards (per-shard gauge)
-    native: Dict[str, float] = {}      # native KV-event counters, summed across shards
+    native: Dict[str, float] = {}      # native KV-event and request counters, summed across shards
     active: Dict[str, float] = {}      # summed per backend_id across shards
     routed_total: Dict[str, float] = {}
     for line in content.splitlines():
         if not line or line.startswith("#"):
             continue
-        if "_native_" in line or "_replica_" in line:
-            for key, rx in _PROM_NATIVE_RES.items():
+        if "_native_" in line or "_replica_" in line or "_http_requests_" in line:
+            for key, rx in (_PROM_HTTP_RES if "_http_" in line else _PROM_NATIVE_RES).items():
                 m = rx.match(line)
                 if m:
                     try:
@@ -888,7 +922,8 @@ def parse_prometheus_report(report_dir: str) -> Dict[str, Any]:
         return {}
 
     sum_keys = ("load_aware_fallbacks_total", "residency_route_downgrades_total",
-                "cache_states_sent_total", "cache_states_received_total") + _NATIVE_KEYS + _REPLICA_KEYS
+                "cache_states_sent_total", "cache_states_received_total",
+                *_PROM_HTTP_RES) + _NATIVE_KEYS + _REPLICA_KEYS
     sums: Dict[str, int] = {}
     active: Dict[str, float] = {}
     routed: Dict[str, float] = {}
@@ -931,6 +966,16 @@ def parse_prometheus_report(report_dir: str) -> Dict[str, Any]:
     if nodes:
         merged["nodes_scraped"] = nodes
     return merged
+
+
+def _bad_request_rate(r: BenchmarkResults) -> Optional[float]:
+    """The higher of the client's and Ranvier's share of failed requests, in percent."""
+    rates = [r.bad_request_rate_pct] if r.bad_request_rate_pct is not None else []
+    if r.total_requests:
+        rates.append((r.failed_requests + r.incomplete_requests) / r.total_requests * 100.0)
+    if r.server_requests_total and r.server_requests_failed is not None:
+        rates.append(r.server_requests_failed / r.server_requests_total * 100.0)
+    return max(rates) if rates else None
 
 
 def parse_benchmark_log(filepath: str, benchmark_type: Optional[str] = None) -> BenchmarkResults:
@@ -1005,6 +1050,8 @@ def parse_benchmark_log(filepath: str, benchmark_type: Optional[str] = None) -> 
         results.kv_prefix_cache_hits = json_stats.get("kv_prefix_cache_hits")
         results.kv_prefix_cache_queries = json_stats.get("kv_prefix_cache_queries")
         results.kv_prefix_cache_backends_scraped = json_stats.get("kv_prefix_cache_backends_scraped")
+        for key in _PLAIN_JSON_KEYS:
+            setattr(results, key, json_stats.get(key))
 
         # Exact raw-sample TTFT percentiles beat Locust's approximated table.
         if json_stats.get("ttft_p99_ms") is not None:
@@ -1134,7 +1181,7 @@ def parse_benchmark_log(filepath: str, benchmark_type: Optional[str] = None) -> 
         results.cache_states_received_total = prom["cache_states_received_total"]
     if "residency_cache_size" in prom:
         results.residency_cache_size = prom["residency_cache_size"]
-    for key in _NATIVE_KEYS + _REPLICA_KEYS + _ALIGNMENT_KEYS:
+    for key in (*_PROM_HTTP_RES, *_NATIVE_KEYS, *_REPLICA_KEYS, *_ALIGNMENT_KEYS, "counters_differenced"):
         if key in prom:
             setattr(results, key, prom[key])
     if "nodes_scraped" in prom:
@@ -1147,6 +1194,8 @@ def parse_benchmark_log(filepath: str, benchmark_type: Optional[str] = None) -> 
     if dist:
         results.backend_active_requests = dist
         results.backend_request_gini = _gini_coefficient(list(dist.values()))
+
+    results.bad_request_rate_pct = _bad_request_rate(results)
 
     # Sync errors
     sync_match = re.search(r"(\d+) new sync errors", content)
@@ -1257,10 +1306,12 @@ def format_markdown_table(results: BenchmarkResults) -> str:
         ("TTFT Route-changed P50 (ms)", results.ttft_cache_miss_p50_ms),
         ("TTFT Route-changed P99 (ms)", results.ttft_cache_miss_p99_ms),
         ("TTFT Improvement (%)", results.ttft_improvement_pct),
-        ("Tokens/Second", results.tokens_per_second),
+        ("Tokens/Second per request", results.tokens_per_second),
+        ("Output Tokens/Second, all requests", results.output_tokens_per_second),
         ("Total Requests", results.total_requests),
         ("Failed Requests", results.failed_requests),
         ("Failure Rate (%)", results.failure_rate_pct),
+        ("Failed or Incomplete, client or server (%)", results.bad_request_rate_pct),
         ("Requests/Second", results.requests_per_sec),
         ("Sync Errors", results.sync_errors),
         ("Validation Passed", results.validation_passed),
@@ -1317,10 +1368,14 @@ def print_summary(results: BenchmarkResults):
 
     print("\nThroughput:")
     if results.tokens_per_second is not None:
-        print(f"  Tokens/Second: {results.tokens_per_second:.1f}")
+        print(f"  Tokens/Second per request: {results.tokens_per_second:.1f}")
+    if results.output_tokens_per_second is not None:
+        print(f"  Output Tokens/Second, all requests: {results.output_tokens_per_second:.1f}")
     print(f"  Requests/Second: {results.requests_per_sec:.2f}")
     print(f"  Total Requests: {results.total_requests}")
     print(f"  Failed Requests: {results.failed_requests}")
+    if results.bad_request_rate_pct is not None:
+        print(f"  Failed or Incomplete (client or server count): {results.bad_request_rate_pct:.1f}%")
 
     print("\nValidation:")
     print(f"  Sync Errors: {results.sync_errors}")
@@ -1333,22 +1388,16 @@ def print_summary(results: BenchmarkResults):
 # Comparison Functions
 # =============================================================================
 
-def _sanitize_bucket_ttft(value: Optional[float], count: Optional[int]) -> Optional[float]:
-    """Drop per-bucket TTFT values that are measurement artifacts or have too few samples.
-
-    Returns None when:
-      - value is missing
-      - the sample count (hit_count for hit metrics, miss_count for miss metrics)
-        is known and below MIN_BUCKET_SAMPLES
-      - the value is below TTFT_FLOOR_MS (physically impossible for an 8B+ LLM)
-    """
+def _bucket_problem(value: Optional[float], count: Optional[int]) -> Optional[str]:
+    """Why a bucket's percentile can't be used, or None. ``count`` is the number of
+    samples behind the value, or None if unknown."""
     if value is None:
-        return None
+        return "no data"
     if count is not None and count < MIN_BUCKET_SAMPLES:
-        return None
+        return f"under {MIN_BUCKET_SAMPLES} samples"
     if value < TTFT_FLOOR_MS:
-        return None
-    return value
+        return f"under {TTFT_FLOOR_MS:.0f} ms: not a model's answer"
+    return None
 
 
 def _sample_tag(baseline_count: Optional[int], new_count: Optional[int]) -> str:
@@ -1366,17 +1415,6 @@ def _sample_tag(baseline_count: Optional[int], new_count: Optional[int]) -> str:
     if baseline_count is None and new_count is None:
         return ""
     return f" [n={_fmt(baseline_count)}/{_fmt(new_count)}]"
-
-
-def _format_improvement_pct(pct: Optional[float]) -> str:
-    """Format a per-run improvement percentage, collapsing extreme artifacts to a cap marker."""
-    if pct is None:
-        return "N/A"
-    if pct > IMPROVEMENT_CAP_PCT:
-        return f">+{int(IMPROVEMENT_CAP_PCT)}%"
-    if pct < -IMPROVEMENT_CAP_PCT:
-        return f"<-{int(IMPROVEMENT_CAP_PCT)}%"
-    return f"{pct:.1f}"
 
 
 def format_change(
@@ -1419,12 +1457,6 @@ def format_change(
 
     pct = (diff / baseline) * 100
 
-    # Cap percentage changes that are always measurement artifacts.
-    if abs(pct) > IMPROVEMENT_CAP_PCT:
-        cap_str = f">+{int(IMPROVEMENT_CAP_PCT)}%" if pct > 0 else f"<-{int(IMPROVEMENT_CAP_PCT)}%"
-        sign = "+" if diff > 0 else ""
-        return f"{sign}{diff:.2f} ({cap_str}) ARTIFACT"
-
     if lower_is_better:
         if pct < -1:
             indicator = "BETTER"
@@ -1441,12 +1473,9 @@ def format_change(
             indicator = "SAME"
 
     sign = "+" if diff > 0 else ""
+    if abs(pct) > IMPROVEMENT_CAP_PCT:
+        return f"{sign}{diff:.2f} (>{sign or '-'}{IMPROVEMENT_CAP_PCT:.0f}%) {indicator}"
     return f"{sign}{diff:.2f} ({sign}{pct:.1f}%) {indicator}"
-
-
-def _max_incomplete_rate(*runs: BenchmarkResults) -> float:
-    """Return the larger of the two incomplete-rate values for honest P99 captioning."""
-    return max((r.incomplete_rate_pct or 0.0) for r in runs)
 
 
 _ARM_LABELS = {
@@ -1489,15 +1518,23 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     val_b = "PASSED" if baseline.validation_passed else "FAILED"
     val_n = "PASSED" if new.validation_passed else "FAILED"
     lines.append(f"  Validation:   {val_b} -> {val_n}")
-    inc_b = baseline.incomplete_rate_pct or 0.0
-    inc_n = new.incomplete_rate_pct or 0.0
-    inc_warn = ""
-    if max(inc_b, inc_n) > 0.0:
-        inc_warn = "   *** TIMEOUTS PRESENT — P99 figures below EXCLUDE incompletes ***"
-    lines.append(
-        f"  Incompletes:  baseline {baseline.incomplete_requests} ({inc_b:.1f}%)  "
-        f"new {new.incomplete_requests} ({inc_n:.1f}%){inc_warn}"
-    )
+    for label, run in (("baseline", baseline), ("new", new)):
+        text = (f"  {label:<9} {run.total_requests} requests, {run.failed_requests} failed, "
+                f"{run.incomplete_requests} incomplete")
+        if run.server_requests_failed is not None:
+            text += f"; Ranvier counted {run.server_requests_failed} failed of {run.server_requests_total}"
+            if run.counters_differenced is False:
+                text += " (with the warm-up)"
+        lines.append(text)
+    bad = max(baseline.bad_request_rate_pct or 0.0, new.bad_request_rate_pct or 0.0)
+    if bad > MAX_BAD_REQUEST_RATE_PCT:
+        lines.append(f"  *** UP TO {bad:.1f}% OF THE REQUESTS FAILED OR STAYED INCOMPLETE: "
+                     "don't draw conclusions from the TTFT figures ***")
+    elif bad > 0:
+        lines.append(f"  The TTFT figures leave out the failed and incomplete requests (up to {bad:.2f}%).")
+    if max(baseline.kv_lookups_per_prompt_token or 0, new.kv_lookups_per_prompt_token or 0) > MAX_KV_LOOKUPS_PER_TOKEN:
+        lines.append("  KV Prefix-Cache Hit counts waiting requests repeatedly here; "
+                     "read KV Prompt Tokens Cached instead.")
     lines.append(f"TTFT source: baseline={baseline.ttft_source or 'unknown'}, "
                  f"new={new.ttft_source or 'unknown'}"
                  + ("  *** locust_table is approximated (±50 ms above 1 s) ***"
@@ -1513,6 +1550,8 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     cache_metrics = [
         ("cache_hit_rate_pct", "Route Consistency (%)", False),
         ("kv_prefix_cache_hit_rate_pct", "KV Prefix-Cache Hit (%)", False),
+        ("kv_prompt_tokens_cached_pct", "KV Prompt Tokens Cached %", False),
+        ("kv_lookups_per_prompt_token", "KV Lookups per Token", None),
         ("cache_hits", "Route-consistent Reqs", False),
         ("cache_misses", "Route-changed Reqs", True),
         ("unique_prefixes", "Unique Prefixes", None),
@@ -1532,16 +1571,14 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
             change_str = ""
         lines.append(f"{name:<25} {baseline_str:>12} {new_str:>12} {change_str:>30}")
 
-    # PER-BUCKET TTFT - This is where the real improvement shows
+    # PER-BUCKET TTFT
     lines.append("")
     lines.append("-" * 80)
-    lines.append("PER-BUCKET TTFT IMPROVEMENT (Large Prefixes)")
+    lines.append("PER-BUCKET TTFT (Large Prefixes)")
     lines.append("-" * 80)
-    lines.append("  (Prefix-aware routing benefits large prefixes most)")
-    lines.append(
-        f"  Guards: floor={TTFT_FLOOR_MS:.0f}ms, min-samples={MIN_BUCKET_SAMPLES}, "
-        f"min-denominator={MIN_IMPROVEMENT_DENOMINATOR_MS:.0f}ms, cap=±{int(IMPROVEMENT_CAP_PCT)}%"
-    )
+    lines.append("  'consistent': the request went to the backend that served its prefix last;")
+    lines.append("  'changed': it didn't, or the prefix was new. Sizes are the client's estimates.")
+    lines.append(f"  A value from under {MIN_BUCKET_SAMPLES} samples, or under {TTFT_FLOOR_MS:.0f} ms, is shown but not compared.")
     lines.append("")
     lines.append(f"{'Metric':<40} {'Baseline':>12} {'New':>12} {'Change':>30}")
 
@@ -1600,84 +1637,31 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
             lines.append("")
             continue
 
-        # Sanitize each percentile against TTFT_FLOOR_MS and per-side sample counts.
-        sb_hit_p50 = _sanitize_bucket_ttft(b_hit_p50, b_hit_c)
-        sn_hit_p50 = _sanitize_bucket_ttft(n_hit_p50, n_hit_c)
-        sb_hit_p99 = _sanitize_bucket_ttft(b_hit_p99, b_hit_c)
-        sn_hit_p99 = _sanitize_bucket_ttft(n_hit_p99, n_hit_c)
-        sb_miss_p50 = _sanitize_bucket_ttft(b_miss_p50, b_miss_c)
-        sn_miss_p50 = _sanitize_bucket_ttft(n_miss_p50, n_miss_c)
-        sb_miss_p99 = _sanitize_bucket_ttft(b_miss_p99, b_miss_c)
-        sn_miss_p99 = _sanitize_bucket_ttft(n_miss_p99, n_miss_c)
-
         hit_tag = _sample_tag(b_hit_c, n_hit_c)
         miss_tag = _sample_tag(b_miss_c, n_miss_c)
         rows = [
-            (f"{title} Hit P50 (ms){hit_tag}",  sb_hit_p50,  sn_hit_p50),
-            (f"{title} Hit P99 (ms){hit_tag}",  sb_hit_p99,  sn_hit_p99),
-            (f"{title} Miss P50 (ms){miss_tag}", sb_miss_p50, sn_miss_p50),
-            (f"{title} Miss P99 (ms){miss_tag}", sb_miss_p99, sn_miss_p99),
+            (f"consistent P50 (ms){hit_tag}", b_hit_p50, n_hit_p50, b_hit_c, n_hit_c),
+            (f"consistent P99 (ms){hit_tag}", b_hit_p99, n_hit_p99, b_hit_c, n_hit_c),
+            (f"changed P50 (ms){miss_tag}", b_miss_p50, n_miss_p50, b_miss_c, n_miss_c),
+            (f"changed P99 (ms){miss_tag}", b_miss_p99, n_miss_p99, b_miss_c, n_miss_c),
         ]
-        for name, bv, nv in rows:
-            if bv is None and nv is None:
-                bv_str, nv_str, change_str = "N/A", "N/A", "insufficient data"
-            else:
-                bv_str = f"{bv:.1f}" if bv is not None else "N/A"
-                nv_str = f"{nv:.1f}" if nv is not None else "N/A"
-                change_str = format_change(bv, nv, True, False)
+        for name, bv, nv, bc, nc in rows:
+            bv_str = f"{bv:.1f}" if bv is not None else "N/A"
+            nv_str = f"{nv:.1f}" if nv is not None else "N/A"
+            change_str = _bucket_problem(bv, bc) or _bucket_problem(nv, nc) or format_change(bv, nv, True)
             lines.append(f"  {name:<38} {bv_str:>12} {nv_str:>12} {change_str:>30}")
 
-        # Per-run improvement % row. The raw value is computed as
-        #   (miss_p50 - hit_p50) / miss_p50 * 100
-        # in locustfile_real.py, so it is unreliable whenever either
-        # hit_p50 or miss_p50 fails sanitation (sub-floor or too few samples),
-        # when the denominator miss_p50 is below MIN_IMPROVEMENT_DENOMINATOR_MS,
-        # or when the magnitude exceeds IMPROVEMENT_CAP_PCT.
-        def _guard_improv(
-            raw: Optional[float],
-            hit_sanitized: Optional[float],
-            miss_sanitized: Optional[float],
-            miss_raw: Optional[float],
-        ) -> (Optional[float], Optional[str]):
-            if raw is None:
-                return None, None
-            if abs(raw) > IMPROVEMENT_CAP_PCT:
-                return None, "artifact"
-            if hit_sanitized is None or miss_sanitized is None:
-                return None, "artifact"
-            if miss_raw is None or miss_raw < MIN_IMPROVEMENT_DENOMINATOR_MS:
-                return None, "baseline too low"
-            return raw, None
+        # Within each arm: how much faster consistent requests were at the median,
+        # (changed - consistent) / changed. Not a comparison of the two arms.
+        def _within_arm(raw, hit, hit_count, miss, miss_count) -> str:
+            if raw is None or _bucket_problem(hit, hit_count) or _bucket_problem(miss, miss_count) \
+                    or miss < MIN_IMPROVEMENT_DENOMINATOR_MS:
+                return "N/A"
+            return f"{raw:.1f}"
 
-        b_improv_guarded, b_reason = _guard_improv(b_improv, sb_hit_p50, sb_miss_p50, b_miss_p50)
-        n_improv_guarded, n_reason = _guard_improv(n_improv, sn_hit_p50, sn_miss_p50, n_miss_p50)
-
-        if b_improv_guarded is None or n_improv_guarded is None:
-            # Prefer "artifact" over "baseline too low" since it's the stronger signal.
-            reasons = [r for r in (b_reason, n_reason) if r]
-            change_str = "artifact" if "artifact" in reasons else (
-                "baseline too low" if "baseline too low" in reasons else "N/A"
-            )
-            b_display = (_format_improvement_pct(b_improv_guarded)
-                         if b_improv_guarded is not None
-                         else ("N/A" if b_improv is None else _format_improvement_pct(b_improv)))
-            n_display = (_format_improvement_pct(n_improv_guarded)
-                         if n_improv_guarded is not None
-                         else ("N/A" if n_improv is None else _format_improvement_pct(n_improv)))
-            # When the raw value was an artifact, hide the misleading digits too.
-            if b_improv_guarded is None and b_reason == "artifact" and b_improv is not None \
-                    and abs(b_improv) <= IMPROVEMENT_CAP_PCT:
-                b_display = "artifact"
-            if n_improv_guarded is None and n_reason == "artifact" and n_improv is not None \
-                    and abs(n_improv) <= IMPROVEMENT_CAP_PCT:
-                n_display = "artifact"
-        else:
-            change_str = format_change(b_improv_guarded, n_improv_guarded, False, True)
-            b_display = _format_improvement_pct(b_improv_guarded)
-            n_display = _format_improvement_pct(n_improv_guarded)
-
-        improv_name = f"{title} Improvement (%)"
-        lines.append(f"  {improv_name:<38} {b_display:>12} {n_display:>12} {change_str:>30}")
+        lines.append(f"  {'consistent vs changed, same arm (%)':<38} "
+                     f"{_within_arm(b_improv, b_hit_p50, b_hit_c, b_miss_p50, b_miss_c):>12} "
+                     f"{_within_arm(n_improv, n_hit_p50, n_hit_c, n_miss_p50, n_miss_c):>12}")
         lines.append("")
 
     if not has_bucket_data:
@@ -1688,23 +1672,13 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     lines.append("-" * 80)
     lines.append("OVERALL TTFT (All Request Sizes)")
     lines.append("-" * 80)
-    lines.append("  (Aggregate may be misleading - see per-bucket for real impact)")
-    max_inc = _max_incomplete_rate(baseline, new)
-    if max_inc > 0.0:
-        # Per-side captioning so the reader can't miss it. Locust excludes
-        # incomplete (timed-out) requests from its TTFT percentile inputs, so
-        # any P99 here is conditional on the run completing — comparing a
-        # "fast" run with high timeouts to a "slow" run with none is comparing
-        # different request populations.
-        lines.append(
-            f"  *** P99 TTFT (excl. timeouts: baseline {(baseline.incomplete_rate_pct or 0.0):.2f}%, "
-            f"new {(new.incomplete_rate_pct or 0.0):.2f}%) ***"
-        )
     lines.append("")
 
     ttft_metrics = [
         ("p50_ttft_ms", "P50 TTFT (ms)", True),
         ("p99_ttft_ms", "P99 TTFT (ms)", True),
+        ("tpot_p50_ms", "P50 per Output Token (ms)", True),
+        ("tpot_p99_ms", "P99 per Output Token (ms)", True),
         ("ttft_cache_hit_p50_ms", "Route-consistent P50 (ms)", True),
         ("ttft_cache_hit_p99_ms", "Route-consistent P99 (ms)", True),
         ("ttft_cache_miss_p50_ms", "Route-changed P50 (ms)", True),
@@ -1731,10 +1705,12 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     request_metrics = [
         ("total_requests", "Total Requests", False),
         ("failed_requests", "Failed (errors)", True),
-        ("incomplete_requests", "Incomplete (timeout)", True),
+        ("incomplete_requests", "Incomplete", True),
         ("incomplete_rate_pct", "Incomplete Rate (%)", True),
         ("failure_rate_pct", "Failure Rate (%)", True),
+        ("bad_request_rate_pct", "Bad, client/server (%)", True),
         ("requests_per_sec", "Requests/sec", False),
+        ("output_tokens_per_second", "Output Tokens/sec", False),
         ("sync_errors", "Sync Errors", True),
     ]
 
@@ -1814,6 +1790,8 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
                 f"  nodes scraped: baseline={ns_b if ns_b is not None else 'N/A'} "
                 f"new={ns_n if ns_n is not None else 'N/A'} (counters summed across nodes)"
             )
+            if False in (baseline.counters_differenced, new.counters_differenced):
+                lines.append("  no start-of-run snapshot for every node: the counters also cover the warm-up")
 
         # Load-aware fallback counter (cumulative since process start). High
         # values relative to total_requests indicate the load-aware logic is
@@ -1970,6 +1948,7 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
             lines.append(f"  {label}: min={mn:.0f} max={mx:.0f} gini={g_str}")
             lines.append(f"    [{list_str}]")
 
+        lines.append("  requests completed per backend:")
         _render_dist("baseline backend dist", baseline.backend_active_requests or {})
         _render_dist("new      backend dist", new.backend_active_requests or {})
 
@@ -1985,28 +1964,14 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     if new.kv_prefix_cache_hit_rate_pct is not None and baseline.kv_prefix_cache_hit_rate_pct is not None:
         kv_delta = new.kv_prefix_cache_hit_rate_pct - baseline.kv_prefix_cache_hit_rate_pct
         lines.append(f"  KV Prefix-Cache Hit: {baseline.kv_prefix_cache_hit_rate_pct:.1f}% -> {new.kv_prefix_cache_hit_rate_pct:.1f}% ({kv_delta:+.1f} pp)")
-    for bucket_key, bucket_label in (("large", "Large"), ("xlarge", "XLarge")):
-        improv = getattr(new, f"ttft_{bucket_key}_improvement_pct", None)
-        miss_p50 = getattr(new, f"ttft_{bucket_key}_miss_p50_ms", None)
-        total = getattr(new, f"ttft_{bucket_key}_total_count", None)
-        if improv is None:
-            continue
-        if total is not None and total < MIN_BUCKET_SAMPLES:
-            lines.append(
-                f"  {bucket_label} Prefix TTFT Improvement: insufficient data (n={total})"
-            )
-            continue
-        if abs(improv) > IMPROVEMENT_CAP_PCT:
-            lines.append(
-                f"  {bucket_label} Prefix TTFT Improvement: {_format_improvement_pct(improv)} (artifact)"
-            )
-            continue
-        if miss_p50 is not None and miss_p50 < MIN_IMPROVEMENT_DENOMINATOR_MS:
-            lines.append(
-                f"  {bucket_label} Prefix TTFT Improvement: N/A (baseline miss P50 too low: {miss_p50:.1f}ms)"
-            )
-            continue
-        lines.append(f"  {bucket_label} Prefix TTFT Improvement: {improv:.1f}%")
+    for key, name in (("p50_ttft_ms", "P50 TTFT"), ("p99_ttft_ms", "P99 TTFT")):
+        b, n = getattr(baseline, key), getattr(new, key)
+        if b and n is not None:
+            lines.append(f"  {name}: {b:.1f} -> {n:.1f} ms ({(n - b) / b * 100:+.1f}%)")
+    if bad > MAX_BAD_REQUEST_RATE_PCT:
+        lines.append(f"  *** Up to {bad:.1f}% of the requests failed: these changes are not a result ***")
+    else:
+        lines.append("  One pair of runs is not a result; bench-runner.sh repeats and aggregates.")
 
     lines.append("=" * 80)
 
@@ -2028,21 +1993,34 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
 # effect" instead of letting a human cherry-pick the best run into a markdown table.
 # See .dev-context/benchmark-tooling-review-2026-07-05.md (F3) and BACKLOG §25.
 
-# Metrics where a smaller value is better (orients the improvement/regression verdict).
+# Metrics an A/B verdict can be drawn on. Of these, a smaller value is better:
 _LOWER_IS_BETTER = {
     "p50_ttft_ms", "p75_ttft_ms", "p90_ttft_ms", "p95_ttft_ms", "p99_ttft_ms",
     "ttft_cache_hit_p50_ms", "ttft_cache_hit_p99_ms",
     "ttft_cache_miss_p50_ms", "ttft_cache_miss_p99_ms",
-    "avg_response_time_ms", "incomplete_rate_pct", "failure_rate_pct",
+    "ttft_large_hit_p50_ms", "ttft_large_hit_p99_ms",
+    "ttft_large_miss_p50_ms", "ttft_large_miss_p99_ms",
+    "ttft_xlarge_hit_p50_ms", "ttft_xlarge_hit_p99_ms",
+    "ttft_xlarge_miss_p50_ms", "ttft_xlarge_miss_p99_ms",
+    "tpot_p50_ms", "tpot_p99_ms",
+    "routing_latency_p50_ms", "routing_latency_p99_ms",
+    "avg_response_time_ms", "incomplete_rate_pct", "failure_rate_pct", "bad_request_rate_pct",
+    "backend_request_gini",
+}
+# ...and of these, a larger one:
+_HIGHER_IS_BETTER = {
+    "cache_hit_rate_pct", "kv_prefix_cache_hit_rate_pct", "kv_prompt_tokens_cached_pct",
+    "tokens_per_second", "output_tokens_per_second", "requests_per_sec", "total_requests",
 }
 
 # Numeric metrics summarized per repeat set. Explicit (not "every numeric field")
 # so the table stays readable and stable across schema growth.
 _AGG_METRICS = [
     "p50_ttft_ms", "p90_ttft_ms", "p95_ttft_ms", "p99_ttft_ms",
-    "cache_hit_rate_pct", "kv_prefix_cache_hit_rate_pct",
-    "ttft_cache_miss_p99_ms", "tokens_per_second",
-    "requests_per_sec", "incomplete_rate_pct", "failure_rate_pct",
+    "tpot_p50_ms", "tpot_p99_ms",
+    "cache_hit_rate_pct", "kv_prefix_cache_hit_rate_pct", "kv_prompt_tokens_cached_pct",
+    "ttft_cache_miss_p99_ms", "tokens_per_second", "output_tokens_per_second",
+    "requests_per_sec", "incomplete_rate_pct", "failure_rate_pct", "bad_request_rate_pct",
     "total_requests",
 ]
 
@@ -2119,6 +2097,7 @@ def aggregate_runs(runs: List[BenchmarkResults],
         "n_repeats": len(runs),
         "ttft_sources": sorted({(r.ttft_source or "unknown") for r in runs}),
         "metrics": per_metric,
+        "worst_bad_request_rate_pct": max(((r.bad_request_rate_pct or 0.0) for r in runs), default=0.0),
         "p99_outliers": outliers,
     }
 
@@ -2126,7 +2105,8 @@ def aggregate_runs(runs: List[BenchmarkResults],
 def aggregate_compare(baseline_runs: List[BenchmarkResults],
                       treatment_runs: List[BenchmarkResults],
                       discriminating_metric: str = "p99_ttft_ms",
-                      arm_orders: Optional[List[Optional[str]]] = None) -> Dict[str, Any]:
+                      arm_orders: Optional[List[Optional[str]]] = None,
+                      max_bad_rate: float = MAX_BAD_REQUEST_RATE_PCT) -> Dict[str, Any]:
     """Paired A/B aggregation: baseline[i] vs treatment[i] over N repeats.
 
     ``arm_orders[i]`` ("rr-first" / "prefix-first" / None) is the physical arm
@@ -2147,9 +2127,14 @@ def aggregate_compare(baseline_runs: List[BenchmarkResults],
     inclusive-method Q3 is the mean of the two worst repeats, so an IQR that
     clears zero can still hide one repeat that went the other way. No
     significance test is performed; this tool has no claim to one at n=3.
+    A verdict is never reliable when any run lost more than ``max_bad_rate`` percent
+    of its requests: its percentiles describe the requests that got through.
     Also flags per-pair affinity-thrash hot-spots (treatment P99 >> baseline P99
     at high hit rate).
     """
+    if discriminating_metric not in _LOWER_IS_BETTER | _HIGHER_IS_BETTER:
+        raise ValueError(f"no verdict can be drawn on '{discriminating_metric}'; choose one of: "
+                         + ", ".join(sorted(_LOWER_IS_BETTER | _HIGHER_IS_BETTER)))
     n = min(len(baseline_runs), len(treatment_runs))
     pairs = list(zip(baseline_runs[:n], treatment_runs[:n]))
 
@@ -2217,8 +2202,17 @@ def aggregate_compare(baseline_runs: List[BenchmarkResults],
                        f"{n_valid - agreeing} repeat(s) moved the other way")
             reliable = False
 
+    if delta_summ is not None and delta_summ["n"] < n:
+        verdict += f"; {n - delta_summ['n']} of {n} repeats have no value for it"
+    worst = max((r.bad_request_rate_pct or 0.0) for r in list(baseline_runs) + list(treatment_runs))
+    if worst > max_bad_rate:
+        reliable = False
+        verdict = (f"NOT RELIABLE: up to {worst:.1f}% of a run's requests failed or stayed incomplete "
+                   f"(limit {max_bad_rate:g}%). Without that: {verdict}")
+
     return {
         "mode": "paired-ab",
+        "worst_bad_request_rate_pct": worst,
         "ttft_sources": sorted({(r.ttft_source or "unknown") for r in baseline_runs + treatment_runs}),
         "discriminating_metric": discriminating_metric,
         "lower_is_better": lower_better,
@@ -2276,6 +2270,11 @@ def format_aggregate(agg: Dict[str, Any]) -> str:
             order = f", {p['arm_order']}" if p.get("arm_order") else ""
             lines.append(f"  repeat {p['repeat']}: {d}  "
                          f"(baseline={p['baseline']}, treatment={p['treatment']}{order})")
+        lines.append("Medians, baseline -> treatment:")
+        for m in _AGG_METRICS:
+            b, t = agg["baseline"].get(m), agg["treatment"].get(m)
+            if b and t:
+                lines.append(f"  {m:28s} {b['median']:.1f} -> {t['median']:.1f}")
         by_order = agg.get("by_arm_order") or {}
         if by_order:
             parts = [f"{o} {s['median']:+.1f}% (n={s['n']})"
@@ -2298,6 +2297,9 @@ def format_aggregate(agg: Dict[str, Any]) -> str:
         lines.append(f"AGGREGATE over {agg['n_repeats']} repeat(s)")
         lines.append("=" * 72)
         lines.append(_ttft_sources_line(agg))
+        if agg["worst_bad_request_rate_pct"] > MAX_BAD_REQUEST_RATE_PCT:
+            lines.append(f"*** up to {agg['worst_bad_request_rate_pct']:.1f}% of a run's requests failed or "
+                         "stayed incomplete: the TTFT figures cover only the rest ***")
         for m, s in agg["metrics"].items():
             lines.append(f"  {m:24s} {_fmt_stat(s)}")
         if agg["p99_outliers"]:
@@ -2324,21 +2326,23 @@ def _arm_order_for(path: str) -> Optional[str]:
 def _resolve_run_input(path: str) -> BenchmarkResults:
     """Accept a report DIR (uses <dir>/benchmark.log), a .csv, or a log file."""
     p = Path(path)
-    if p.is_dir():
-        # bench.sh writes <dir>/FAILED when an arm crashed (no stats block) or the
-        # server ran a different routing mode than the arm's label. Such a dir is
-        # not a measurement and must never enter a comparison or an aggregate.
-        marker = p / "FAILED"
-        if marker.exists():
-            reason = marker.read_text().strip() or "no reason recorded"
-            raise SystemExit(f"refusing {path}: arm marked FAILED by bench.sh ({reason})")
-        log = p / "benchmark.log"
-        if not log.exists():
-            raise FileNotFoundError(f"no benchmark.log in report dir: {path}")
-        return parse_benchmark_log(str(log))
     if path.endswith(".csv"):
         return load_csv_results(path)
-    return parse_benchmark_log(path)
+    if p.is_dir():
+        p = p / "benchmark.log"
+        if not p.exists() and not p.with_name("FAILED").exists():
+            raise FileNotFoundError(f"no benchmark.log in report dir: {path}")
+    # bench.sh writes FAILED next to an arm's log when the arm is not a measurement: it
+    # crashed, a backend died, too many requests failed, or the server ran another
+    # routing mode than the arm's label. It must never enter a comparison.
+    marker = p.with_name("FAILED")
+    if marker.exists():
+        reason = marker.read_text().strip() or "no reason recorded"
+        raise SystemExit(f"refusing {path}: arm marked FAILED by bench.sh ({reason})")
+    results = parse_benchmark_log(str(p))
+    if results.total_requests == 0 and results.p99_ttft_ms is None:
+        raise SystemExit(f"refusing {path}: the log holds no results (did the run finish?)")
+    return results
 
 
 # =============================================================================
@@ -2411,11 +2415,45 @@ def workload_mismatches(manifests: List[Dict[str, Any]]) -> List[str]:
     return diffs
 
 
-def warn_on_workload_mismatch(paths: List[str]) -> bool:
-    """Print a loud stderr warning if the runs' workload knobs differ.
+def _setup_of(m: Dict[str, Any]) -> Dict[str, Any]:
+    """What a run's figures depend on besides its workload. Leaves out what the arms of
+    one A/B always differ in: the routing mode and which arm ran first."""
+    setup: Dict[str, Any] = {
+        "Ranvier image": (m.get("server_image") or {}).get("id"),
+        "commit": m.get("commit"),
+        "vLLM version": m.get("vllm_version"),
+        "KV cache per backend": (m.get("regime") or {}).get("kv_cache_tokens_min"),
+        "prefix working set": (m.get("regime") or {}).get("prefix_working_set_tokens_est"),
+    }
+    for block, left_out in (("hardware", ()), ("procedure", ("arm_order",)), ("routing", ("mode",))):
+        for key, value in (m.get(block) or {}).items():
+            if key not in left_out:
+                setup[f"{block} {key}"] = value
+    return setup
 
-    Returns True if a mismatch was reported. Missing manifests (older runs) are
-    noted once but never block — the check is advisory, comparability-focused.
+
+def setup_mismatches(manifests: List[Dict[str, Any]]) -> Dict[str, List[Any]]:
+    """Setup items recorded by every manifest that are not the same in all of them.
+    vLLM's cache size varies by a few blocks from start to start; 2% is the same size."""
+    setups = [_setup_of(m) for m in manifests if m]
+    if len(setups) < 2:
+        return {}
+    diffs = {}
+    for key in setups[0]:
+        values = [s.get(key) for s in setups]
+        if key == "KV cache per backend" and None not in values and max(values) <= 1.02 * min(values):
+            continue
+        if None not in values and len({json.dumps(v, sort_keys=True) for v in values}) > 1:
+            diffs[key] = values
+    return diffs
+
+
+def warn_on_workload_mismatch(paths: List[str]) -> bool:
+    """Print a loud stderr warning if the runs' workload knobs differ, and a note of
+    every other recorded difference (image, vLLM version, routing settings, ...).
+
+    Returns True if the workloads differ. Missing manifests (older runs) are
+    noted once but never block: the check is advisory.
     """
     manifests = [load_manifest(p) for p in paths]
     present = [m for m in manifests if m]
@@ -2425,6 +2463,11 @@ def warn_on_workload_mismatch(paths: List[str]) -> bool:
               file=sys.stderr)
     if len(present) < 2:
         return False
+    other = setup_mismatches(present)
+    if other:
+        print("⚠ DIFFERENT SETUP: besides the routing mode, these runs also differ in:", file=sys.stderr)
+        for key, values in other.items():
+            print(f"  {key}: " + " | ".join(str(v) for v in values), file=sys.stderr)
     diffs = workload_mismatches(present)
     if not diffs:
         return False
@@ -2505,17 +2548,8 @@ def cmd_summary(args):
 def cmd_compare(args):
     """Compare command: Compare two benchmark results."""
     try:
-        # Load baseline
-        if args.baseline.endswith(".csv"):
-            baseline = load_csv_results(args.baseline)
-        else:
-            baseline = parse_benchmark_log(args.baseline)
-
-        # Load new
-        if args.new.endswith(".csv"):
-            new = load_csv_results(args.new)
-        else:
-            new = parse_benchmark_log(args.new)
+        baseline = _resolve_run_input(args.baseline)
+        new = _resolve_run_input(args.new)
 
         # Comparability guard: loudly warn if the two runs' workload knobs differ.
         warn_on_workload_mismatch([args.baseline, args.new])
@@ -2548,7 +2582,8 @@ def cmd_aggregate(args):
                       file=sys.stderr)
                 return 1
             agg = aggregate_compare(baseline, treatment, args.metric,
-                                    arm_orders=[_arm_order_for(p) for p in args.inputs])
+                                    arm_orders=[_arm_order_for(p) for p in args.inputs],
+                                    max_bad_rate=args.max_bad_rate)
         else:
             agg = aggregate_runs(treatment)
 
@@ -2659,8 +2694,8 @@ Examples:
 
     # Compare command
     compare_parser = subparsers.add_parser("compare", help="Compare two benchmark results")
-    compare_parser.add_argument("baseline", help="Baseline result file (CSV or log)")
-    compare_parser.add_argument("new", help="New result file (CSV or log)")
+    compare_parser.add_argument("baseline", help="Baseline result (report dir, CSV or log)")
+    compare_parser.add_argument("new", help="New result (report dir, CSV or log)")
 
     # Aggregate command
     aggregate_parser = subparsers.add_parser(
@@ -2679,6 +2714,11 @@ Examples:
     aggregate_parser.add_argument(
         "--metric", default="p99_ttft_ms",
         help="Discriminating metric for the A/B verdict (default: p99_ttft_ms)",
+    )
+    aggregate_parser.add_argument(
+        "--max-bad-rate", type=float, default=MAX_BAD_REQUEST_RATE_PCT, metavar="PCT",
+        help="No verdict is reliable when more than this share of a run's requests failed "
+             "or stayed incomplete (default: %(default)s)",
     )
     aggregate_parser.add_argument("--json", help="Write structured aggregate JSON to this path")
 

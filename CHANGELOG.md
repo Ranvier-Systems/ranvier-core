@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Large requests failed when the backend had closed an idle connection.** vLLM closes a connection after
+  5 seconds without a request, and Ranvier keeps it in its pool for up to 60. A request of more than about
+  16 KB (roughly 4,000 tokens) that met such a connection failed with status 502, and counted against the
+  backend's circuit breaker. Ranvier now sends it again on a new connection, as it already did for smaller
+  requests, and a closed idle connection no longer counts against the circuit breaker.
+  **You are affected** if your prompts are that long and a backend sometimes gets no request for
+  5 seconds. `seastar_ranvier_http_requests_failed` counts these requests together with other failures.
+  **Without upgrading,** set `RANVIER_POOL_IDLE_TIMEOUT=4` (`pool.idle_timeout_seconds`).
+
+### Benchmark tooling
+
+An audit of the scripts for real GPUs found this bug and several of its own
+(`.dev-context/benchmark-accuracy-audit-2026-12-31.md`). **20–25% of the requests in the published October
+runs on the 50-prefix set had failed, and 4–6% on the fitted set,** and they were counted as very fast
+answers. No comparison changes direction, but some figures change:
+`docs/benchmarks/benchmark-results-current.md` has a correction.
+
+- The client recognises error replies and replies that break off. `bench.sh` stops when more than 1% of an
+  arm's requests failed (`--max-bad-rate`), when a vLLM backend dies, or when a backend refuses to reset
+  its cache. `results_parser.py` shows Ranvier's own failure count and calls no such comparison reliable.
+- `bench.sh --image REF` benchmarks a published image. `--prompt-sampling replay` plays conversations from
+  a prompt file turn by turn.
+- Prefixes that are longer than the model's context are cut to fit.
+- `bench-runner.sh --resume` and `--skip` keep the results of earlier runs in the aggregates, and Ctrl+C
+  ends the suite with a summary.
+
 ## [2.6.0] - 2026-12-31
 
 The images move from Fedora 39 to Fedora 44, and Seastar is updated from July to December 2026.

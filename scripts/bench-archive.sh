@@ -87,14 +87,18 @@ for f in "$SRC"/compare_"${PREFIX}"*.txt "$SRC"/runner_summary_"${PREFIX}"*.md; 
 done
 
 # Per-arm files, flattened under the arm's directory name
-for arm in "$SRC"/"${PREFIX}"*_8gpu_*/; do
+for arm in "$SRC"/"${PREFIX}"*[0-9]gpu_*/; do
     arm="${arm%/}"; a="$(basename "$arm")"
     put "$arm/manifest.json" "$DST/$a.manifest.json"
+    put "$arm/FAILED" "$DST/$a.FAILED"   # why bench.sh rejected the arm
     keep_dumps=false
     case "$a" in *_prefix) keep_dumps=true ;; esac
     $WITH_RR && keep_dumps=true
     for n in 1 2 3; do
-        $keep_dumps && put "$arm/prometheus_metrics_node$n.txt" "$DST/$a.prometheus_metrics_node$n.txt.gz" gzip
+        # The counters are read as end minus start, so both dumps are kept
+        for dump in prometheus_metrics_node$n prometheus_metrics_start_node$n; do
+            $keep_dumps && put "$arm/$dump.txt" "$DST/$a.$dump.txt.gz" gzip
+        done
         $WITH_LOGS && put "$arm/ranvier_node$n.log" "$DST/$a.ranvier_node$n.log.gz" gzip
     done
 done

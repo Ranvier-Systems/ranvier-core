@@ -24,7 +24,7 @@
 #   ./scripts/bench.sh --skip-vllm --vllm-endpoints 10.0.0.1:8000,10.0.0.2:8000
 #
 # From a fresh Lambda instance:
-#   curl -fsSL https://raw.githubusercontent.com/Ranvier-Systems/ranvier-core/main/scripts/bench.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Ranvier-Systems/ranvier-core/main/scripts/bench.sh | bash -s -- --setup
 #
 # =============================================================================
 
@@ -51,6 +51,8 @@ DEFAULT_STOP_TIMEOUT="90"
 DEFAULT_MAX_TOKENS="100"
 DEFAULT_VLLM_VERSION="0.15.1"
 GHCR_IMAGE="ghcr.io/ranvier-systems/ranvier:latest"
+# An arm where more requests than this failed or stayed incomplete is no measurement.
+DEFAULT_MAX_BAD_RATE="1"
 
 # Colors
 RED='\033[0;31m'
@@ -67,6 +69,8 @@ ORIGINAL_CMD="$0 $*"
 # State
 VLLM_PIDS=()
 CLEANUP_DONE=false
+RUN_PID_FILE="${TMPDIR:-/tmp}/ranvier-bench.pid"
+VLLM_LOG_DIR="${VLLM_LOG_DIR:-/tmp}"   # vllm_gpu<N>.log of the running backends
 VLLM_ENDPOINTS=()  # Array of host:port pairs for external vLLM
 
 # Early exit for --help (before trap is set)
@@ -169,21 +173,10 @@ cleanup() {
         return
     fi
     CLEANUP_DONE=true
+    set +e  # one failing step must not skip the rest
 
     echo ""
     log_header "Cleaning up"
-
-    # Stop memory sampler if running
-    if [[ -n "${MEM_SAMPLER_PID:-}" ]] && kill -0 "$MEM_SAMPLER_PID" 2>/dev/null; then
-        kill "$MEM_SAMPLER_PID" 2>/dev/null
-        wait "$MEM_SAMPLER_PID" 2>/dev/null || true
-        # Final memory capture
-        if [[ -n "${MEM_LOG:-}" ]]; then
-            echo "# END $(date -Iseconds)" >> "$MEM_LOG"
-            docker stats --no-stream --format '{{.Name}},{{.MemUsage}}' 2>/dev/null | grep ranvier >> "$MEM_LOG" || true
-        fi
-        log_ok "Memory sampler stopped"
-    fi
 
     # Kill vLLM processes (stored PIDs first, then broad sweep for children)
     if [ ${#VLLM_PIDS[@]} -gt 0 ]; then
@@ -201,12 +194,15 @@ cleanup() {
         done
     fi
 
-    # Sweep for any remaining vLLM processes (renamed children like VLLM::EngineCore)
-    if detect_vllm_processes; then
-        log_info "Killing remaining vLLM child processes..."
-        kill_vllm_processes --force-only
+    # Sweep for any remaining vLLM processes (renamed children like VLLM::EngineCore).
+    # Never with --skip-vllm: those backends belong to somebody else.
+    if [[ "$SKIP_VLLM" != true ]]; then
+        if detect_vllm_processes; then
+            log_info "Killing remaining vLLM child processes..."
+            kill_vllm_processes --force-only
+        fi
+        log_ok "vLLM processes stopped"
     fi
-    log_ok "vLLM processes stopped"
 
     # Stop Docker containers
     if [ -f docker-compose.benchmark-real.yml ]; then
@@ -215,6 +211,14 @@ cleanup() {
             --profile benchmark down -v --remove-orphans 2>/dev/null || true
         log_ok "Ranvier containers stopped"
     fi
+    rm -f "$RUN_PID_FILE"
+}
+
+# Ctrl+C, kill or a closed terminal: clean up once, then exit with the usual code.
+on_signal() {
+    trap '' INT TERM HUP PIPE
+    cleanup
+    exit "$1"
 }
 
 # -----------------------------------------------------------------------------
@@ -236,7 +240,7 @@ SETUP OPTIONS:
     --install-deps      Install vLLM and dependencies before running
 
 BENCHMARK OPTIONS:
-    --model MODEL       Model to benchmark (default: meta-llama/Llama-3.2-1B-Instruct)
+    --model MODEL       Model to benchmark (default: meta-llama/Llama-3.1-8B-Instruct)
     --gpus N            Number of GPUs to use (default: auto-detect)
     --duration TIME     Duration per benchmark run (default: 5m). Note: with --compare
                         this is applied to EACH benchmark, doubling total runtime.
@@ -251,6 +255,11 @@ BENCHMARK OPTIONS:
                         CHURN_SEED (42).
     --prompt-file FILE  Path to JSONL prompt file (ShareGPT/OpenAI format)
                         See tests/integration/data/prompts/ for examples
+    --prompt-sampling S How requests are taken from --prompt-file: random (default),
+                        sequential, weighted (each request is one line's last user turn)
+                        or replay (each user plays whole conversations turn by turn; use
+                        this for chat data such as LMSYS or ShareGPT, where the earlier
+                        turns are what a cache can reuse)
     --prefix-ratio R    Shared prefix ratio 0.0-1.0 (default: 0.9)
     --prefix-max-tokens N  Maximum prefix size in tokens (default: 8000)
     --num-prefixes N    Number of distinct large prefixes in the stress pool (default: 50,
@@ -368,16 +377,16 @@ BENCHMARK OPTIONS:
                         bench.sh refuses to run a mislabelled combination.
     --hash-strategy S   Ranvier hash strategy: bounded_load (default), p2c, jump, modular.
                         Sets RANVIER_HASH_STRATEGY for the cluster.
-    --miss-placement M  Where a cache miss (new prefix) is placed: hash (default,
-                        the strategy's bucket) or least_loaded (fewest learned-route
-                        tokens, then fewest routes, lowest load, probe order). Sets
+    --miss-placement M  Where a cache miss (new prefix) is placed: least_loaded (default:
+                        fewest learned-route tokens, then fewest routes, lowest load,
+                        probe order) or hash (the strategy's bucket). Sets
                         RANVIER_MISS_PLACEMENT. The fitted-suite leg A finding:
                         hash placement alone costs +8..12% P99 at 13B/20u.
     --bounded-load-epsilon E
                         Divert allowance under bounded_load: cap = avg * (1 + E)
-                        (default: 0.25). Sets RANVIER_BOUNDED_LOAD_EPSILON.
-    --vllm-version VER  Pin vLLM to a specific version (default: ${DEFAULT_VLLM_VERSION}).
-                        Ensures reproducible benchmarks across instances.
+                        (default: 1.0). Sets RANVIER_BOUNDED_LOAD_EPSILON.
+    --vllm-version VER  The vLLM version to install and to require (default: 0.15.1).
+                        A run stops when another version is installed.
     --max-model-len N   Max sequence length for vLLM (reduces memory for large models).
                         Auto-clamped to fit the KV cache when omitted, so models with a
                         large native context (e.g. CodeLlama-13b @ 16384) start instead
@@ -394,6 +403,9 @@ BENCHMARK OPTIONS:
                         rates without affecting TTFT. Use 20-50 for TTFT-focused runs.
     --stop-timeout N    Seconds to wait for in-flight requests at benchmark end (default: 90)
                         Increase for large models or high load to reduce incomplete requests
+    --max-bad-rate PCT  An arm where more than PCT percent of the requests failed or stayed
+                        incomplete is marked FAILED and the run stops (default: 1). Latency
+                        figures leave such requests out, so they can't be compared.
 
 EXTERNAL VLLM OPTIONS:
     --skip-vllm             Don't start vLLM (use existing endpoints)
@@ -402,6 +414,9 @@ EXTERNAL VLLM OPTIONS:
                             Example: --vllm-endpoints 10.0.0.1:8000,10.0.0.2:8000
 
 OTHER OPTIONS:
+    --image REF         Benchmark this Ranvier image, for example
+                        ghcr.io/ranvier-systems/ranvier:2.6.0 (pulled when missing). The
+                        manifest records its id, tags and digest.
     --build-image       Build ranvier:latest from this checkout before running
                         (instead of reusing an existing image or pulling GHCR,
                         which tracks main). REQUIRED when benchmarking C++
@@ -481,9 +496,6 @@ if [[ "${NO_ARGS:-}" == "true" ]]; then
     exit 0
 fi
 
-# Now set the trap (after help/usage check, so cleanup doesn't run)
-trap cleanup EXIT INT TERM
-
 # -----------------------------------------------------------------------------
 # Pre-flight check for stale processes
 # -----------------------------------------------------------------------------
@@ -493,7 +505,7 @@ preflight_check() {
 
     # Check for existing ranvier benchmark containers
     local existing_containers
-    existing_containers=$(docker ps --filter "name=ranvier-benchmark" --format "{{.Names}}" 2>/dev/null | head -5)
+    existing_containers=$(docker ps --filter "name=ranvier-bench" --format "{{.Names}}" 2>/dev/null | head -5)
     if [ -n "$existing_containers" ]; then
         log_warn "Found existing Ranvier benchmark containers:"
         echo "$existing_containers" | sed 's/^/    /'
@@ -501,7 +513,7 @@ preflight_check() {
     fi
 
     # Check for existing vLLM processes (parent + renamed children like VLLM::EngineCore)
-    if detect_vllm_processes; then
+    if [[ "$SKIP_VLLM" != true ]] && detect_vllm_processes; then
         log_warn "Found existing vLLM processes"
         stale_found=true
     fi
@@ -511,14 +523,14 @@ preflight_check() {
         log_info "Cleaning up stale processes from previous run..."
 
         # Kill all vLLM processes (handles renamed children and GPU-holding processes)
-        kill_vllm_processes
+        [[ "$SKIP_VLLM" != true ]] && kill_vllm_processes
 
         # Stop containers
         docker compose -f docker-compose.benchmark-real.yml -p ranvier-benchmark-real \
             --profile benchmark down -v --remove-orphans 2>/dev/null || true
 
         # Verify GPUs are free
-        if command -v nvidia-smi &>/dev/null; then
+        if [[ "$SKIP_VLLM" != true ]] && command -v nvidia-smi &>/dev/null; then
             local gpu_pids
             gpu_pids=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | sort -u)
             if [ -n "$gpu_pids" ]; then
@@ -533,11 +545,6 @@ preflight_check() {
         echo ""
     fi
 }
-
-# Run preflight check (unless --help or --setup-only)
-if [[ ! " $* " =~ " --help " ]] && [[ ! " $* " =~ " -h " ]] && [[ ! " $* " =~ " --setup " ]]; then
-    preflight_check
-fi
 
 # -----------------------------------------------------------------------------
 # Argument parsing
@@ -587,6 +594,8 @@ CACHE_RESIDENCY_THRESHOLD=""
 COMPRESSION_RATIO=""
 PRIORITY_QUEUE=false
 PROMPT_FILE=""
+PROMPT_SAMPLING_FLAG=""     # --prompt-sampling: random | sequential | weighted | replay
+MAX_BAD_RATE="$DEFAULT_MAX_BAD_RATE"
 STOP_TIMEOUT="$DEFAULT_STOP_TIMEOUT"
 MAX_TOKENS="$DEFAULT_MAX_TOKENS"
 VLLM_VERSION="$DEFAULT_VLLM_VERSION"
@@ -595,6 +604,7 @@ GPU_MEM_UTIL="0.85"
 CPUSET_OVERRIDE=""
 BUILD_IMAGE=false
 ALLOW_STALE_IMAGE=false
+IMAGE_FLAG="${RANVIER_IMAGE:-}"   # --image: benchmark this image instead of ranvier:latest
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -605,6 +615,7 @@ while [[ $# -gt 0 ]]; do
         --spawn-rate)     SPAWN_RATE="$2"; shift 2 ;;
         --prompt-dist)    PROMPT_DIST="$2"; shift 2 ;;
         --prompt-file)    PROMPT_FILE="$2"; shift 2 ;;
+        --prompt-sampling) PROMPT_SAMPLING_FLAG="$2"; shift 2 ;;
         --prefix-ratio)   PREFIX_RATIO="$2"; shift 2 ;;
         --prefix-max-tokens) PREFIX_MAX_TOKENS="$2"; shift 2 ;;
         --pacing)         PACING_S="$2"; shift 2 ;;
@@ -647,13 +658,15 @@ while [[ $# -gt 0 ]]; do
         --vllm-version)   VLLM_VERSION="$2"; shift 2 ;;
         --max-tokens)     MAX_TOKENS="$2"; shift 2 ;;
         --stop-timeout)   STOP_TIMEOUT="$2"; shift 2 ;;
+        --max-bad-rate)   MAX_BAD_RATE="$2"; shift 2 ;;
         --cpuset)          CPUSET_OVERRIDE="$2"; shift 2 ;;
         --priority-queue) PRIORITY_QUEUE=true; shift ;;
         --build-image)    BUILD_IMAGE=true; shift ;;
+        --image)          IMAGE_FLAG="$2"; shift 2 ;;
         --allow-stale-image) ALLOW_STALE_IMAGE=true; shift ;;
         --debug)          DEBUG_BUILD=true; shift ;;
         -h|--help)        print_help; exit 0 ;;
-        *)                log_error "Unknown option: $1"; print_help; exit 1 ;;
+        *)                log_error "Unknown option: $1 (see --help)"; exit 1 ;;
     esac
 done
 
@@ -692,11 +705,91 @@ case "$BASELINE_MODE" in
     least_loaded)       BASELINE_LABEL="Least-Loaded" ;;
 esac
 
-# Validate --order (only meaningful with --compare; harmless otherwise).
-if [[ "$ORDER" != "rr-first" && "$ORDER" != "prefix-first" ]]; then
-    log_error "--order must be rr-first or prefix-first (got: $ORDER)"
+# Everything else a typo can break is checked here, before minutes of GPU time
+# go into starting vLLM. The servers and Locust would reject most of it only later,
+# and the server ignores an unknown hash strategy without an error.
+need() {  # need <flag> <value> <allowed values...>: an empty value means "not given"
+    local flag="$1" value="$2" allowed; shift 2
+    [[ -z "$value" ]] && return 0
+    for allowed in "$@"; do [[ "$value" == "$allowed" ]] && return 0; done
+    log_error "$flag must be one of: $* (got: $value)"
+    exit 1
+}
+need_number() {  # need_number <flag> <value> <regex> <description>
+    [[ -z "$2" || "$2" =~ ^($3)$ ]] && return 0
+    log_error "$1 must be $4 (got: $2)"
+    exit 1
+}
+INT_RE='[0-9]+'; POSITIVE_RE='[1-9][0-9]*'; DECIMAL_RE='[0-9]+([.][0-9]+)?|[.][0-9]+'
+need --order "$ORDER" rr-first prefix-first
+need --prompt-sampling "$PROMPT_SAMPLING_FLAG" random sequential weighted replay
+need --hash-strategy "$HASH_STRATEGY" bounded_load p2c jump modular
+need --miss-placement "$MISS_PLACEMENT" hash least_loaded
+need --kv-events-materialize "$KV_EVENTS_MATERIALIZE" on off
+need --chat-template "$CHAT_TEMPLATE" none llama3 chatml mistral llama2 codellama kimi
+need --prompt-dist "$PROMPT_DIST" short medium long mixed stress large-prefix large_prefix churn file
+need_number --duration "$DURATION" "$POSITIVE_RE[smhSMH]?" "a number with s, m or h, such as 10m"
+need_number --users "$USERS" "$POSITIVE_RE" "a positive integer"
+need_number --spawn-rate "$SPAWN_RATE" "$DECIMAL_RE" "a number"
+need_number --gpus "$GPUS" "$POSITIVE_RE" "a positive integer"
+need_number --tp "$TP_SIZE" "$POSITIVE_RE" "a positive integer"
+need_number --max-tokens "$MAX_TOKENS" "$POSITIVE_RE" "a positive integer"
+need_number --max-model-len "$MAX_MODEL_LEN" "$POSITIVE_RE" "a positive integer"
+need_number --stop-timeout "$STOP_TIMEOUT" "$INT_RE" "a number of seconds"
+need_number --prefix-max-tokens "$PREFIX_MAX_TOKENS" "$POSITIVE_RE" "a positive integer"
+need_number --prefix-ratio "$PREFIX_RATIO" "0([.][0-9]+)?|[.][0-9]+|1([.]0+)?" "between 0 and 1"
+need_number --pacing "$PACING_S" "$DECIMAL_RE" "a number of seconds"
+need_number --max-bad-rate "$MAX_BAD_RATE" "$DECIMAL_RE" "a percentage"
+need_number --gpu-mem-util "$GPU_MEM_UTIL" "0?[.][0-9]+|1([.]0+)?" "between 0 and 1"
+need_number --bounded-load-epsilon "$BOUNDED_LOAD_EPSILON" "$DECIMAL_RE" "a number"
+need_number --load-imbalance-factor "$LOAD_IMBALANCE_FACTOR" "$DECIMAL_RE" "a number"
+need_number --load-imbalance-floor "$LOAD_IMBALANCE_FLOOR" "$INT_RE" "an integer"
+need_number --cache-residency-threshold "$CACHE_RESIDENCY_THRESHOLD" "$DECIMAL_RE" "a number"
+need_number --compression-ratio "$COMPRESSION_RATIO" "$DECIMAL_RE" "a number"
+need_number --kv-events-depth "$KV_EVENTS_DEPTH" "$INT_RE" "an integer"
+need_number --replication "$REPLICATION" "[0-9]|[1-5][0-9]|6[0-4]" "an integer from 0 to 64"
+
+if [[ "$SETUP_ONLY" != true ]]; then
+    for given in "--prompt-file:$PROMPT_FILE" "--tokenizer:$TOKENIZER"; do
+        if [[ -n "${given#*:}" && ! -f "${given#*:}" ]]; then
+            log_error "${given%%:*}: no such file: ${given#*:}"
+            exit 1
+        fi
+    done
+fi
+# A path given relative to the caller's directory must survive the cd to the repo.
+[[ -n "$PROMPT_FILE" && -f "$PROMPT_FILE" ]] && PROMPT_FILE="$(readlink -f "$PROMPT_FILE")"
+[[ -n "$TOKENIZER" && -f "$TOKENIZER" ]] && TOKENIZER="$(readlink -f "$TOKENIZER")"
+if [[ -n "$PROMPT_SAMPLING_FLAG" ]]; then
+    if [[ -z "$PROMPT_FILE" ]]; then
+        log_error "--prompt-sampling needs --prompt-file"
+        exit 1
+    fi
+    export PROMPT_SAMPLING="$PROMPT_SAMPLING_FLAG"
+fi
+if [[ -n "$IMAGE_FLAG" && ( "$BUILD_IMAGE" = true || "${DEBUG_BUILD:-}" == "true" ) ]]; then
+    log_error "--image can't be combined with --build-image or --debug"
     exit 1
 fi
+if [[ -n "$CPUSET_OVERRIDE" && "$CPUSET_OVERRIDE" != "off" ]]; then
+    IFS=',' read -ra CPUSETS <<< "$CPUSET_OVERRIDE"
+    if [[ ${#CPUSETS[@]} -ne 3 ]]; then
+        log_error "--cpuset needs exactly 3 comma-separated ranges, such as 0-7,8-15,16-23 (got: $CPUSET_OVERRIDE)"
+        exit 1
+    fi
+fi
+# factor/floor govern the divert allowance only under jump and modular (router_service.cpp
+# compute_load_allowance). A run labelled "factor 3.0" under bounded_load measured the defaults.
+case "${HASH_STRATEGY:-${RANVIER_HASH_STRATEGY:-bounded_load}}" in
+    jump|modular) ;;
+    *)
+        if [[ -n "$LOAD_IMBALANCE_FACTOR$LOAD_IMBALANCE_FLOOR${RANVIER_LOAD_IMBALANCE_FACTOR:-}${RANVIER_LOAD_IMBALANCE_FLOOR:-}" ]]; then
+            log_error "--load-imbalance-factor and --load-imbalance-floor have no effect under hash strategy '${HASH_STRATEGY:-${RANVIER_HASH_STRATEGY:-bounded_load}}'."
+            log_error "Use --bounded-load-epsilon (bounded_load), or add --hash-strategy jump so factor/floor apply."
+            exit 1
+        fi
+        ;;
+esac
 
 # -----------------------------------------------------------------------------
 # Preflight checks
@@ -719,7 +812,7 @@ else
         cd "$REPO_DIR"
         git pull origin main 2>/dev/null || true
     else
-        git clone git@github.com:Ranvier-Systems/ranvier-core.git "$REPO_DIR"
+        git clone https://github.com/Ranvier-Systems/ranvier-core.git "$REPO_DIR"
         cd "$REPO_DIR"
     fi
     log_ok "Repository ready at $REPO_DIR"
@@ -730,7 +823,7 @@ if [[ "$SETUP_ONLY" != true ]]; then
     if [[ -z "${HF_TOKEN:-}" ]]; then
         log_warn "HF_TOKEN not set - required for gated models like Llama"
         log_info "Set with: export HF_TOKEN=your_token"
-        if [[ "$MODEL" == *"llama"* ]] || [[ "$MODEL" == *"Llama"* ]]; then
+        if [[ "$DRY_RUN" != true && "$SKIP_VLLM" != true && "$MODEL" == *[Ll]lama* ]]; then
             log_error "Llama models require HF_TOKEN. Exiting."
             exit 1
         fi
@@ -739,7 +832,9 @@ if [[ "$SETUP_ONLY" != true ]]; then
     fi
 fi
 
-# Check Docker
+# Check Docker (--setup installs it, and a dry run or --install-deps doesn't use it)
+DOCKER_COMPOSE="docker compose"
+if [[ "$SETUP_ONLY" != true && "$INSTALL_DEPS" != true && "$DRY_RUN" != true ]]; then
 if ! command -v docker &> /dev/null; then
     log_error "Docker not found. Please install Docker first."
     exit 1
@@ -755,20 +850,21 @@ fi
 log_ok "Docker available"
 
 # Check docker compose
-if docker compose version &> /dev/null; then
-    DOCKER_COMPOSE="docker compose"
-else
+if ! docker compose version &> /dev/null; then
     log_error "Docker Compose not found"
     exit 1
 fi
 log_ok "Docker Compose available"
+fi
 
 # Detect GPUs
+if command -v nvidia-smi &> /dev/null; then
+    GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)
+fi
 if [[ -z "$GPUS" ]]; then
     if command -v nvidia-smi &> /dev/null; then
         GPUS=$(nvidia-smi --list-gpus 2>/dev/null | wc -l)
         if [[ "$GPUS" -gt 0 ]]; then
-            GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)
             log_ok "Detected $GPUS GPUs: $GPU_NAME"
         else
             log_warn "No GPUs detected, defaulting to 2"
@@ -962,18 +1058,48 @@ else
     NUM_BACKENDS=$GPUS
 fi
 
+if [[ ${#VLLM_ENDPOINTS[@]} -gt 0 ]]; then
+    NUM_BACKENDS=${#VLLM_ENDPOINTS[@]}
+    TOTAL_GPUS=$NUM_BACKENDS  # names the report directories; the real count isn't known
+fi
+
+# Where every backend is reached. One on this machine is "localhost" for this script
+# and "host.docker.internal" inside the containers.
+[[ "$SKIP_VLLM" = true ]] || VLLM_HOST="localhost"
+BACKEND_HOSTS=()
+BACKEND_PORTS=()
+BACKEND_ARGS=()   # -e options for the Locust container
+for ((i=0; i<NUM_BACKENDS; i++)); do
+    if [[ ${#VLLM_ENDPOINTS[@]} -gt 0 ]]; then
+        BACKEND_HOST="${VLLM_ENDPOINTS[$i]%:*}"
+        BACKEND_PORT="${VLLM_ENDPOINTS[$i]##*:}"
+        if [[ "${VLLM_ENDPOINTS[$i]}" != *:* || ! "$BACKEND_PORT" =~ ^[0-9]+$ ]]; then
+            log_error "--vllm-endpoints: '${VLLM_ENDPOINTS[$i]}' is not host:port"
+            exit 1
+        fi
+    else
+        BACKEND_HOST="$VLLM_HOST"
+        BACKEND_PORT=$((DEFAULT_VLLM_PORT_START + i))
+    fi
+    BACKEND_HOSTS+=("$BACKEND_HOST")
+    BACKEND_PORTS+=("$BACKEND_PORT")
+    case "$BACKEND_HOST" in localhost|127.*|0.0.0.0) BACKEND_HOST="host.docker.internal" ;; esac
+    BACKEND_ARGS+=(-e "BACKEND$((i+1))_IP=$BACKEND_HOST" -e "BACKEND$((i+1))_PORT=$BACKEND_PORT")
+done
+
 # -----------------------------------------------------------------------------
 # Full output logging (enabled by default, disable with --no-log)
 # -----------------------------------------------------------------------------
 
-if [[ "$LOG_ALL" = true ]]; then
+if [[ "$LOG_ALL" = true && "$DRY_RUN" != true ]]; then
     # Create output directory early for logging
     mkdir -p "$OUTPUT_DIR"
     RUN_LOG="${OUTPUT_DIR}/run_$(date +%Y%m%d_%H%M%S).log"
     log_ok "Logging all output to: $RUN_LOG"
 
     # Redirect stdout and stderr to both terminal and log file
-    exec > >(tee -a "$RUN_LOG") 2>&1
+    # tee must outlive a Ctrl+C, or the cleanup writes into a closed pipe
+    exec > >(trap '' INT TERM HUP; exec tee -a "$RUN_LOG") 2>&1
 
     # Log system info at the start
     echo "============================================="
@@ -998,8 +1124,26 @@ fi
 # Setup-only mode (--setup flag)
 # -----------------------------------------------------------------------------
 
+# importlib reads the package's metadata; "import vllm" takes about ten seconds.
+installed_vllm_version() {
+    python3 -c 'from importlib.metadata import version; print(version("vllm"))' 2>/dev/null || true
+}
+
+# pip for the same python3 that runs vLLM. Shows pip's own words when it fails.
+install_python_packages() {
+    local out
+    if out=$(python3 -m pip install "$@" 2>&1); then
+        echo "$out" | tail -2
+        return 0
+    fi
+    log_error "pip install $* failed:"
+    echo "$out" | tail -8
+    return 1
+}
+
 if [[ "$SETUP_ONLY" = true ]]; then
     log_header "One-Time System Setup"
+    SETUP_PROBLEMS=()
 
     # Check/install Docker
     if ! command -v docker &> /dev/null; then
@@ -1030,6 +1174,7 @@ if [[ "$SETUP_ONLY" = true ]]; then
         log_ok "Docker Compose available"
     else
         log_warn "Docker Compose not available - may need to install docker-compose-plugin"
+        SETUP_PROBLEMS+=("Docker Compose is missing (package docker-compose-plugin)")
     fi
 
     # System limits for Seastar
@@ -1061,53 +1206,38 @@ if [[ "$SETUP_ONLY" = true ]]; then
     log_ok "Created $OUTPUT_DIR directory"
 
     # Install vLLM (for running LLM backends)
-    if ! command -v vllm &> /dev/null && ! python3 -c "import vllm" 2>/dev/null; then
-        log_info "Installing vLLM v${VLLM_VERSION} (this may take a few minutes)..."
-        if command -v pip3 &> /dev/null; then
-            PIP="pip3"
-        elif command -v pip &> /dev/null; then
-            PIP="pip"
-        else
-            log_warn "pip not found - skipping vLLM installation"
-            log_info "Install manually: pip install 'vllm==${VLLM_VERSION}' 'numpy<2' tokenizers"
-            PIP=""
-        fi
-        if [[ -n "$PIP" ]]; then
-            $PIP install "vllm==${VLLM_VERSION}" 2>&1 | tail -5
-            $PIP install "numpy<2" 2>&1 | tail -2  # vLLM compatibility fix
-            log_ok "vLLM v${VLLM_VERSION} installed"
-        fi
+    INSTALLED_VLLM=$(installed_vllm_version)
+    if [[ "$INSTALLED_VLLM" == "$VLLM_VERSION" ]]; then
+        log_ok "vLLM v${INSTALLED_VLLM} already installed"
     else
-        INSTALLED_VLLM=$(python3 -c "import vllm; print(vllm.__version__)" 2>/dev/null || echo "unknown")
-        if [[ "$INSTALLED_VLLM" != "$VLLM_VERSION" ]]; then
-            log_warn "vLLM version mismatch: installed=$INSTALLED_VLLM, expected=$VLLM_VERSION"
-            log_info "Run with --install-deps to install the pinned version, or use --vllm-version $INSTALLED_VLLM"
+        [[ -n "$INSTALLED_VLLM" ]] && log_warn "vLLM v${INSTALLED_VLLM} is installed; replacing it with v${VLLM_VERSION}"
+        log_info "Installing vLLM v${VLLM_VERSION} (this may take a few minutes)..."
+        if install_python_packages "vllm==${VLLM_VERSION}" "numpy<2" && [[ "$(installed_vllm_version)" == "$VLLM_VERSION" ]]; then
+            log_ok "vLLM v${VLLM_VERSION} installed"
         else
-            log_ok "vLLM v${INSTALLED_VLLM} already installed"
+            SETUP_PROBLEMS+=("vLLM ${VLLM_VERSION} is not installed (python3 -m pip install 'vllm==${VLLM_VERSION}' 'numpy<2'; a virtual environment avoids most conflicts)")
         fi
     fi
 
     # Install tokenizers (for client-side tokenization option)
-    if ! python3 -c "import tokenizers" 2>/dev/null; then
-        log_info "Installing tokenizers (for client-side tokenization)..."
-        if [[ -n "${PIP:-}" ]] || command -v pip3 &> /dev/null; then
-            PIP="${PIP:-pip3}"
-            $PIP install tokenizers 2>&1 | tail -2
-            log_ok "tokenizers installed"
-        fi
-    else
+    if python3 -c "import tokenizers" 2>/dev/null; then
         log_ok "tokenizers already installed"
+    elif install_python_packages tokenizers; then
+        log_ok "tokenizers installed"
+    else
+        SETUP_PROBLEMS+=("the Python package tokenizers is not installed")
     fi
 
     # Pre-build Docker images (only if docker is accessible)
     if ! docker ps &> /dev/null; then
         log_warn "Docker not accessible - skipping image builds"
         log_info "After running 'newgrp docker', re-run: ./scripts/bench.sh --setup"
+        SETUP_PROBLEMS+=("this user can't run docker yet (newgrp docker, then --setup again)")
     elif [[ "${DEBUG_BUILD:-}" == "true" ]]; then
         # Debug builds must be built locally
         log_info "Building Ranvier Docker image (Debug mode)..."
         docker build --build-arg BUILD_TYPE=Debug -t ranvier:latest -f Dockerfile.production . > /dev/null 2>&1 && \
-            log_ok "Ranvier image built (Debug)" || log_warn "Could not build Ranvier image"
+            log_ok "Ranvier image built (Debug)" || SETUP_PROBLEMS+=("the Ranvier image did not build")
     else
         # Try to pull from GHCR first (much faster), fall back to local build
         log_info "Pulling Ranvier image from GHCR..."
@@ -1117,17 +1247,22 @@ if [[ "$SETUP_ONLY" = true ]]; then
         elif [[ -f "Dockerfile.production" ]]; then
             log_warn "GHCR pull failed, building locally (this may take a while)..."
             docker build -t ranvier:latest -f Dockerfile.production . > /dev/null 2>&1 && \
-                log_ok "Ranvier image built" || log_warn "Could not build Ranvier image"
+                log_ok "Ranvier image built" || SETUP_PROBLEMS+=("the Ranvier image could be neither pulled nor built")
         fi
     fi
 
     if docker ps &> /dev/null && [[ -f "tests/integration/Dockerfile.locust" ]]; then
         log_info "Pre-building Locust Docker image..."
         docker build -t ranvier-locust:latest -f tests/integration/Dockerfile.locust tests/integration/ > /dev/null 2>&1 && \
-            log_ok "Locust image built" || log_warn "Could not build Locust image"
+            log_ok "Locust image built" || SETUP_PROBLEMS+=("the Locust image did not build")
     fi
 
     # Summary
+    if [[ ${#SETUP_PROBLEMS[@]} -gt 0 ]]; then
+        log_header "Setup Incomplete"
+        for problem in "${SETUP_PROBLEMS[@]}"; do log_error "$problem"; done
+        exit 1
+    fi
     log_header "Setup Complete"
     echo ""
     echo "Next steps:"
@@ -1171,23 +1306,9 @@ fi
 if [[ "$INSTALL_DEPS" = true ]]; then
     log_header "Installing Dependencies"
 
-    if command -v pip3 &> /dev/null; then
-        PIP="pip3"
-    elif command -v pip &> /dev/null; then
-        PIP="pip"
-    else
-        log_error "pip not found. Please install Python pip first."
-        exit 1
-    fi
-
     log_info "Installing vLLM v${VLLM_VERSION} (this may take a few minutes)..."
-    $PIP install "vllm==${VLLM_VERSION}" 2>&1 | tail -5
-    log_ok "vLLM v${VLLM_VERSION} installed"
-
-    # numpy<2 compatibility fix for vLLM
-    log_info "Installing numpy<2 (vLLM compatibility fix)..."
-    $PIP install "numpy<2" 2>&1 | tail -2
-    log_ok "numpy<2 installed"
+    install_python_packages "vllm==${VLLM_VERSION}" "numpy<2" || exit 1
+    log_ok "vLLM v$(installed_vllm_version) installed"
 
     log_header "Dependencies Installed"
     echo ""
@@ -1230,6 +1351,8 @@ if [[ "$DRY_RUN" = true ]]; then
     [[ -n "$LOAD_IMBALANCE_FACTOR" ]] && echo "  Imbalance Factor: $LOAD_IMBALANCE_FACTOR"
     [[ -n "$LOAD_IMBALANCE_FLOOR" ]] && echo "  Imbalance Floor:  $LOAD_IMBALANCE_FLOOR"
     [[ -n "$HASH_STRATEGY" ]] && echo "  Hash Strategy:   $HASH_STRATEGY"
+    [[ -n "${PROMPT_SAMPLING:-}" ]] && echo "  Prompt Sampling: $PROMPT_SAMPLING"
+    [[ -n "$IMAGE_FLAG" ]] && echo "  Ranvier Image:   $IMAGE_FLAG"
     [[ -n "$BOUNDED_LOAD_EPSILON" ]] && echo "  Bounded Epsilon: $BOUNDED_LOAD_EPSILON"
     [[ -n "$CACHE_RESIDENCY_THRESHOLD" ]] && echo "  Residency Thresh: $CACHE_RESIDENCY_THRESHOLD"
     [[ -n "$REPLICATION" ]] && echo "  Replication:     max_holders=$REPLICATION"
@@ -1294,39 +1417,158 @@ if [[ "$DRY_RUN" = true ]]; then
 fi
 
 # -----------------------------------------------------------------------------
-# Validate prompt file if specified
+# From here on this run owns the containers (and vLLM, unless --skip-vllm)
 # -----------------------------------------------------------------------------
 
-if [[ -n "$PROMPT_FILE" ]]; then
-    if [[ ! -f "$PROMPT_FILE" ]]; then
-        log_error "Prompt file not found: $PROMPT_FILE"
+PROMPT_FILE_SHA=""
+[[ -n "$PROMPT_FILE" ]] && PROMPT_FILE_SHA=$(sha256sum "$PROMPT_FILE" | cut -c1-16)
+# The locustfile reads these; exported here so the estimate, the manifest and Locust agree.
+[[ -n "$PREFIX_MAX_TOKENS" ]] && export LARGE_PREFIX_MAX_TOKENS="$PREFIX_MAX_TOKENS"
+[[ -n "$PROMPT_FILE" ]] && log_ok "Prompt file: $PROMPT_FILE (sampling: ${PROMPT_SAMPLING:-random})"
+
+# Two runs at once would stop each other's containers and vLLM.
+OTHER_RUN=$(cat "$RUN_PID_FILE" 2>/dev/null || true)
+if [[ "$OTHER_RUN" =~ ^[0-9]+$ && "$OTHER_RUN" != "$$" ]] \
+        && tr '\0' ' ' < "/proc/$OTHER_RUN/cmdline" 2>/dev/null | grep -q 'bench\.sh'; then
+    log_error "Another bench.sh is running (process $OTHER_RUN). Stop it or wait for it."
+    exit 1
+fi
+echo "$$" > "$RUN_PID_FILE"
+trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+preflight_check
+
+# -----------------------------------------------------------------------------
+# Docker images (before vLLM: a failure here should not cost GPU time)
+# -----------------------------------------------------------------------------
+
+log_header "Preparing Docker Images"
+
+build_image() {  # build_image <tag> <docker build arguments...>
+    local tag="$1" log="${TMPDIR:-/tmp}/${1%%:*}_image_build.log"; shift
+    if ! docker build -t "$tag" "$@" > "$log" 2>&1; then
+        log_error "Building $tag failed; the end of $log:"
+        tail -20 "$log"
         exit 1
     fi
-    log_ok "Prompt file: $PROMPT_FILE"
+}
+
+# Get Ranvier image if needed
+if [[ "${DEBUG_BUILD:-}" == "true" ]]; then
+    # Debug builds must be built locally
+    log_info "Debug build requested - building with debug symbols..."
+    build_image ranvier:latest --build-arg BUILD_TYPE=Debug -f Dockerfile.production .
+    log_ok "Ranvier image built (Debug)"
+elif [[ -n "$IMAGE_FLAG" ]]; then
+    # The operator names the server to measure, so its age against this checkout
+    # doesn't matter. The compose file reads RANVIER_IMAGE.
+    if ! docker image inspect "$IMAGE_FLAG" &> /dev/null; then
+        log_info "Pulling $IMAGE_FLAG..."
+        docker pull "$IMAGE_FLAG" || { log_error "Could not pull $IMAGE_FLAG"; exit 1; }
+    fi
+    export RANVIER_IMAGE="$IMAGE_FLAG"
+    log_ok "Benchmarking $IMAGE_FLAG"
+elif [[ "$BUILD_IMAGE" = true ]]; then
+    # Forced local build: the only way branch C++ changes reach the benchmark
+    # (GHCR tracks main, and an existing ranvier:latest is reused blindly).
+    log_info "Building Ranvier image from this checkout (--build-image)..."
+    build_image ranvier:latest -f Dockerfile.production .
+    log_ok "Ranvier image built from commit $(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+elif ! docker image inspect ranvier:latest &> /dev/null; then
+    # Try to pull from GHCR first (much faster), fall back to local build
+    log_info "Pulling Ranvier image from GHCR..."
+    if docker pull "$GHCR_IMAGE" > /dev/null 2>&1; then
+        docker tag "$GHCR_IMAGE" ranvier:latest
+        PULLED_FROM_GHCR=true
+        log_ok "Ranvier image pulled from GHCR (tracks main — not this branch's C++ changes)"
+    else
+        log_warn "GHCR pull failed, building locally..."
+        build_image ranvier:latest -f Dockerfile.production .
+        BUILT_FALLBACK=true
+        log_ok "Ranvier image built"
+    fi
+else
+    # Reusing an existing image is the classic way to benchmark the wrong
+    # server: the checkout moves (branch with C++ changes) but ranvier:latest
+    # does not, and the manifest still records the checkout's commit. Refuse
+    # when the image predates the newest commit that touched the server
+    # sources, unless --allow-stale-image says the operator knows.
+    IMAGE_CREATED_RAW=$(docker image inspect -f '{{.Created}}' ranvier:latest 2>/dev/null)
+    IMAGE_CREATED=$(echo "$IMAGE_CREATED_RAW" | cut -dT -f1)
+    IMAGE_TS=$(date -d "$IMAGE_CREATED_RAW" +%s 2>/dev/null || echo 0)
+    SRC_TS=$(git log -1 --format=%ct -- src CMakeLists.txt Dockerfile.production 2>/dev/null || echo 0)
+    SRC_DESC=$(git log -1 --format='%h %s' -- src CMakeLists.txt Dockerfile.production 2>/dev/null || echo unknown)
+    if [[ "$IMAGE_TS" -gt 0 && "$SRC_TS" -gt 0 && "$IMAGE_TS" -lt "$SRC_TS" ]]; then
+        if [[ "$ALLOW_STALE_IMAGE" = true ]]; then
+            log_warn "ranvier:latest (built $(date -d "@$IMAGE_TS" '+%Y-%m-%d %H:%M' 2>/dev/null)) predates the newest server-source commit ($SRC_DESC); running anyway (--allow-stale-image). The manifest records this."
+        else
+            log_error "ranvier:latest was built $(date -d "@$IMAGE_TS" '+%Y-%m-%d %H:%M' 2>/dev/null), BEFORE the newest commit touching src/ in this checkout:"
+            log_error "  $SRC_DESC ($(date -d "@$SRC_TS" '+%Y-%m-%d %H:%M' 2>/dev/null))"
+            log_error "The run would benchmark a server that does not contain that change, while the manifest records this commit."
+            log_error "Fix: ./scripts/bench.sh --build-image ...   (or: docker build -t ranvier:latest -f Dockerfile.production .)"
+            log_error "Override only if you know the image is right: --allow-stale-image"
+            exit 1
+        fi
+    else
+        log_info "Using existing ranvier:latest (created ${IMAGE_CREATED:-unknown}; newest server-source commit: $SRC_DESC) — pass --build-image to rebuild from this checkout"
+    fi
+    if [[ -n "$(git status --porcelain -- src CMakeLists.txt 2>/dev/null)" ]]; then
+        log_warn "Uncommitted changes under src/ — the existing image cannot contain them; pass --build-image if they are the change under test."
+    fi
 fi
+
+# Record what server actually ran, independent of the checkout's commit.
+SERVER_IMAGE_REF="${RANVIER_IMAGE:-ranvier:latest}"
+SERVER_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$SERVER_IMAGE_REF" 2>/dev/null | sed 's/^sha256://' | cut -c1-12)
+SERVER_IMAGE_CREATED=$(docker image inspect -f '{{.Created}}' "$SERVER_IMAGE_REF" 2>/dev/null)
+SERVER_IMAGE_TAGS=$(docker image inspect -f '{{join .RepoTags " "}}' "$SERVER_IMAGE_REF" 2>/dev/null)
+SERVER_IMAGE_DIGESTS=$(docker image inspect -f '{{join .RepoDigests " "}}' "$SERVER_IMAGE_REF" 2>/dev/null)
+SERVER_IMAGE_SOURCE="existing"
+[[ "$BUILD_IMAGE" = true || "${DEBUG_BUILD:-}" == "true" || "${BUILT_FALLBACK:-false}" = true ]] && SERVER_IMAGE_SOURCE="built_from_checkout"
+[[ "${PULLED_FROM_GHCR:-false}" = true ]] && SERVER_IMAGE_SOURCE="ghcr_main"
+[[ -n "$IMAGE_FLAG" ]] && SERVER_IMAGE_SOURCE="image_flag"
+log_info "Server image: $SERVER_IMAGE_REF, id $SERVER_IMAGE_ID, tags: ${SERVER_IMAGE_TAGS:-none}"
+
+# Build locust image unconditionally: the locustfiles are baked into the image
+# (Dockerfile.locust COPY), so reusing a stale image silently runs an outdated
+# workload. With layer caching this is a no-op when nothing changed.
+log_info "Building Locust image..."
+build_image ranvier-locust:latest -f tests/integration/Dockerfile.locust tests/integration/
+log_ok "Locust image ready"
 
 # -----------------------------------------------------------------------------
 # Start vLLM backends
 # -----------------------------------------------------------------------------
 
+BACKENDS_VISIBLE=true   # false: the operator said to go on although this host can't reach them
 if [[ "$SKIP_VLLM" = false ]]; then
     log_header "Starting vLLM Backends"
 
-    # Check if vLLM is available
-    if ! python3 -c "import vllm" 2>/dev/null; then
-        log_error "vLLM not installed."
-        log_info "Install manually:"
-        log_info "  pip install vllm"
-        log_info "  pip install 'numpy<2'  # compatibility fix"
-        log_info ""
-        log_info "Or re-run with --install-deps:"
-        log_info "  $0 --install-deps"
+    # The installed vLLM must be the version the run is labelled with
+    INSTALLED_VLLM=$(installed_vllm_version)
+    if [[ "$INSTALLED_VLLM" != "$VLLM_VERSION" ]]; then
+        log_error "vLLM ${VLLM_VERSION} is needed, but ${INSTALLED_VLLM:-none} is installed."
+        log_info "Install it:  $0 --install-deps${INSTALLED_VLLM:+   (or pass --vllm-version $INSTALLED_VLLM)}"
         exit 1
+    fi
+
+    # Download the model once, before eight processes wait for it and the start-up
+    # limit below runs. vLLM reads the same Hugging Face cache.
+    if [[ ! -d "$MODEL" ]]; then
+        log_info "Downloading $MODEL (skipped when it is in the Hugging Face cache)..."
+        if ! python3 -c 'import sys
+from huggingface_hub import snapshot_download
+snapshot_download(sys.argv[1], allow_patterns=["*.safetensors", "*.json", "*.model", "*.txt", "*.jinja"],
+                  ignore_patterns=["original/*"])' "$MODEL"; then
+            log_warn "The download failed (see above). vLLM will try by itself."
+        fi
     fi
 
     for ((i=0; i<NUM_BACKENDS; i++)); do
         PORT=$((DEFAULT_VLLM_PORT_START + i))
-        LOG_FILE="/tmp/vllm_gpu${i}.log"
+        LOG_FILE="${VLLM_LOG_DIR}/vllm_gpu${i}.log"
         # Each vLLM instance needs a unique MASTER_PORT for PyTorch distributed
         # to avoid port conflicts when running multiple instances
         DIST_PORT=$((29500 + i))
@@ -1373,7 +1615,7 @@ if [[ "$SKIP_VLLM" = false ]]; then
         # between --compare arms, see reset_vllm_prefix_cache) only as a
         # "development" endpoint behind this env var; without it the call is a
         # 404 (observed on vLLM 0.15.1, 2026-10-08) and the arms carry over KV.
-        env CUDA_VISIBLE_DEVICES=$GPU_IDS HF_TOKEN="$HF_TOKEN" MASTER_PORT=$DIST_PORT \
+        env CUDA_VISIBLE_DEVICES=$GPU_IDS HF_TOKEN="${HF_TOKEN:-}" MASTER_PORT=$DIST_PORT \
             VLLM_SERVER_DEV_MODE=1 "${KV_EVENTS_VLLM_ENV[@]}" \
             python3 -m vllm.entrypoints.openai.api_server \
             --model "$MODEL" \
@@ -1393,15 +1635,9 @@ if [[ "$SKIP_VLLM" = false ]]; then
     # Wait for all vLLM instances to be healthy
     log_info "Waiting for vLLM backends to be ready..."
 
-    MAX_WAIT=300  # 5 minutes
+    MAX_WAIT=600  # 10 minutes; a process that dies is noticed at once
     WAIT_INTERVAL=5
     ELAPSED=0
-
-    # 70B models with TP take much longer to load (model sharding + weight distribution)
-    if [[ "$TP_SIZE" -gt 1 ]]; then
-        MAX_WAIT=600  # 10 minutes for large TP models
-        log_info "Using extended timeout (${MAX_WAIT}s) for TP=$TP_SIZE model loading..."
-    fi
 
     while [[ $ELAPSED -lt $MAX_WAIT ]]; do
         ALL_HEALTHY=true
@@ -1427,9 +1663,9 @@ if [[ "$SKIP_VLLM" = false ]]; then
                 # 47 s in) was lost before anyone read it.
                 mkdir -p "$OUTPUT_DIR"
                 KEPT_LOG="${OUTPUT_DIR}/vllm_gpu${i}_startup_failure_$(date +%Y%m%d_%H%M%S).log"
-                cp "/tmp/vllm_gpu${i}.log" "$KEPT_LOG" 2>/dev/null || true
+                cp "${VLLM_LOG_DIR}/vllm_gpu${i}.log" "$KEPT_LOG" 2>/dev/null || true
                 log_error "vLLM instance $i died during start-up. Log kept at $KEPT_LOG (tail below)"
-                tail -40 "/tmp/vllm_gpu${i}.log" 2>/dev/null | grep -v '^\s*$' | tail -25
+                tail -40 "${VLLM_LOG_DIR}/vllm_gpu${i}.log" 2>/dev/null | grep -v '^\s*$' | tail -25
                 exit 1
             fi
         done
@@ -1452,7 +1688,7 @@ if [[ "$SKIP_VLLM" = false ]]; then
                 if ss -ltn 2>/dev/null | grep -qE "[:.]${KV_PUB_PORT}[[:space:]]"; then
                     log_ok "Instance $i: KV-event publisher listening on :${KV_PUB_PORT}"
                 else
-                    log_warn "Instance $i: nothing is listening on KV-event publisher port :${KV_PUB_PORT}; Ranvier's subscriber will receive no events from it (check --kv-events-config in /tmp/vllm_gpu${i}.log)"
+                    log_warn "Instance $i: nothing is listening on KV-event publisher port :${KV_PUB_PORT}; Ranvier's subscriber will receive no events from it (check --kv-events-config in ${VLLM_LOG_DIR}/vllm_gpu${i}.log)"
                 fi
             done
         fi
@@ -1473,168 +1709,45 @@ if [[ "$SKIP_VLLM" = false ]]; then
 else
     log_header "Using External vLLM"
 
-    # Handle explicit endpoints vs host+port pattern
-    if [[ ${#VLLM_ENDPOINTS[@]} -gt 0 ]]; then
-        log_info "Using ${#VLLM_ENDPOINTS[@]} explicit endpoints"
-        GPUS=${#VLLM_ENDPOINTS[@]}
-        NUM_BACKENDS=${#VLLM_ENDPOINTS[@]}
-
-        # Health check each endpoint
-        FAILED=0
-        for ((i=0; i<${#VLLM_ENDPOINTS[@]}; i++)); do
-            ENDPOINT="${VLLM_ENDPOINTS[$i]}"
-            HOST="${ENDPOINT%:*}"
-            PORT="${ENDPOINT#*:}"
-            if curl -sf --connect-timeout 5 "http://${HOST}:${PORT}/health" > /dev/null 2>&1; then
-                log_ok "Backend $((i+1)): $HOST:$PORT healthy"
-            else
-                log_warn "Backend $((i+1)): $HOST:$PORT unreachable"
-                FAILED=$((FAILED + 1))
-            fi
-        done
-
-        if [[ $FAILED -gt 0 ]]; then
-            log_warn "$FAILED endpoint(s) unreachable from this host"
-            log_info "Docker containers may still be able to reach them"
-            read -p "Continue anyway? [y/N] " -n 1 -r
-            echo
-            if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-                log_info "Aborted."
-                exit 0
-            fi
-        fi
-    else
-        log_info "Host: $VLLM_HOST"
-        log_info "Ports: $DEFAULT_VLLM_PORT_START - $((DEFAULT_VLLM_PORT_START + NUM_BACKENDS - 1))"
-
-        # Health check external endpoints (sequential ports)
-        FAILED=0
-        for ((i=0; i<NUM_BACKENDS; i++)); do
-            PORT=$((DEFAULT_VLLM_PORT_START + i))
-            if curl -sf --connect-timeout 5 "http://${VLLM_HOST}:$PORT/health" > /dev/null 2>&1; then
-                log_ok "GPU $i: $VLLM_HOST:$PORT healthy"
-            else
-                log_warn "GPU $i: $VLLM_HOST:$PORT unreachable"
-                FAILED=$((FAILED + 1))
-            fi
-        done
-
-        if [[ $FAILED -gt 0 ]]; then
-            log_warn "$FAILED endpoint(s) unreachable from this host"
-            log_info "Docker containers may still be able to reach them"
-            read -p "Continue anyway? [y/N] " -n 1 -r
-            echo
-            if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-                log_info "Aborted."
-                exit 0
-            fi
-        fi
-    fi
-fi
-
-# -----------------------------------------------------------------------------
-# Build backend environment variables
-# -----------------------------------------------------------------------------
-
-# Build BACKEND{N}_IP and BACKEND{N}_PORT env vars
-BACKEND_ENV=""
-for ((i=1; i<=NUM_BACKENDS; i++)); do
-    if [[ ${#VLLM_ENDPOINTS[@]} -gt 0 ]]; then
-        # Use explicit endpoints
-        ENDPOINT="${VLLM_ENDPOINTS[$((i-1))]}"
-        HOST="${ENDPOINT%:*}"
-        PORT="${ENDPOINT#*:}"
-    elif [[ "$SKIP_VLLM" = true ]]; then
-        # Use host + sequential ports
-        HOST="$VLLM_HOST"
-        PORT=$((DEFAULT_VLLM_PORT_START + i - 1))
-    else
-        # Local vLLM via Docker network
-        HOST="host.docker.internal"
-        PORT=$((DEFAULT_VLLM_PORT_START + i - 1))
-    fi
-    BACKEND_ENV+="BACKEND${i}_IP=$HOST BACKEND${i}_PORT=$PORT "
-done
-
-# -----------------------------------------------------------------------------
-# Start Ranvier cluster
-# -----------------------------------------------------------------------------
-
-log_header "Starting Ranvier Cluster"
-
-# Get Ranvier image if needed
-if [[ "${DEBUG_BUILD:-}" == "true" ]]; then
-    # Debug builds must be built locally
-    log_info "Debug build requested - building with debug symbols..."
-    docker build --build-arg BUILD_TYPE=Debug -t ranvier:latest -f Dockerfile.production . > /dev/null 2>&1
-    log_ok "Ranvier image built (Debug)"
-elif [[ "$BUILD_IMAGE" = true ]]; then
-    # Forced local build: the only way branch C++ changes reach the benchmark
-    # (GHCR tracks main, and an existing ranvier:latest is reused blindly).
-    log_info "Building Ranvier image from this checkout (--build-image)..."
-    if docker build -t ranvier:latest -f Dockerfile.production . > /tmp/ranvier_image_build.log 2>&1; then
-        log_ok "Ranvier image built from commit $(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
-    else
-        log_error "Ranvier image build failed — tail of /tmp/ranvier_image_build.log:"
-        tail -20 /tmp/ranvier_image_build.log
-        exit 1
-    fi
-elif ! docker image inspect ranvier:latest &> /dev/null; then
-    # Try to pull from GHCR first (much faster), fall back to local build
-    log_info "Pulling Ranvier image from GHCR..."
-    if docker pull "$GHCR_IMAGE" > /dev/null 2>&1; then
-        docker tag "$GHCR_IMAGE" ranvier:latest
-        PULLED_FROM_GHCR=true
-        log_ok "Ranvier image pulled from GHCR (tracks main — not this branch's C++ changes)"
-    else
-        log_warn "GHCR pull failed, building locally..."
-        docker build -t ranvier:latest -f Dockerfile.production . > /dev/null 2>&1
-        BUILT_FALLBACK=true
-        log_ok "Ranvier image built"
-    fi
-else
-    # Reusing an existing image is the classic way to benchmark the wrong
-    # server: the checkout moves (branch with C++ changes) but ranvier:latest
-    # does not, and the manifest still records the checkout's commit. Refuse
-    # when the image predates the newest commit that touched the server
-    # sources, unless --allow-stale-image says the operator knows.
-    IMAGE_CREATED_RAW=$(docker image inspect -f '{{.Created}}' ranvier:latest 2>/dev/null)
-    IMAGE_CREATED=$(echo "$IMAGE_CREATED_RAW" | cut -dT -f1)
-    IMAGE_TS=$(date -d "$IMAGE_CREATED_RAW" +%s 2>/dev/null || echo 0)
-    SRC_TS=$(git log -1 --format=%ct -- src CMakeLists.txt Dockerfile.production 2>/dev/null || echo 0)
-    SRC_DESC=$(git log -1 --format='%h %s' -- src CMakeLists.txt Dockerfile.production 2>/dev/null || echo unknown)
-    if [[ "$IMAGE_TS" -gt 0 && "$SRC_TS" -gt 0 && "$IMAGE_TS" -lt "$SRC_TS" ]]; then
-        if [[ "$ALLOW_STALE_IMAGE" = true ]]; then
-            log_warn "ranvier:latest (built $(date -d "@$IMAGE_TS" '+%Y-%m-%d %H:%M' 2>/dev/null)) predates the newest server-source commit ($SRC_DESC); running anyway (--allow-stale-image). The manifest records this."
+    FAILED=0
+    for ((i=0; i<NUM_BACKENDS; i++)); do
+        if curl -sf --connect-timeout 5 "http://${BACKEND_HOSTS[$i]}:${BACKEND_PORTS[$i]}/health" > /dev/null 2>&1; then
+            log_ok "Backend $((i+1)): ${BACKEND_HOSTS[$i]}:${BACKEND_PORTS[$i]} healthy"
         else
-            log_error "ranvier:latest was built $(date -d "@$IMAGE_TS" '+%Y-%m-%d %H:%M' 2>/dev/null), BEFORE the newest commit touching src/ in this checkout:"
-            log_error "  $SRC_DESC ($(date -d "@$SRC_TS" '+%Y-%m-%d %H:%M' 2>/dev/null))"
-            log_error "The run would benchmark a server that does not contain that change, while the manifest records this commit."
-            log_error "Fix: ./scripts/bench.sh --build-image ...   (or: docker build -t ranvier:latest -f Dockerfile.production .)"
-            log_error "Override only if you know the image is right: --allow-stale-image"
+            log_warn "Backend $((i+1)): ${BACKEND_HOSTS[$i]}:${BACKEND_PORTS[$i]} unreachable"
+            FAILED=$((FAILED + 1))
+        fi
+    done
+
+    if [[ $FAILED -gt 0 ]]; then
+        log_warn "$FAILED endpoint(s) unreachable from this host"
+        log_info "Docker containers may still be able to reach them"
+        REPLY=n
+        read -p "Continue anyway? [y/N] " -n 1 -r || true
+        echo
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+            log_error "Aborted."
             exit 1
         fi
-    else
-        log_info "Using existing ranvier:latest (created ${IMAGE_CREATED:-unknown}; newest server-source commit: $SRC_DESC) — pass --build-image to rebuild from this checkout"
-    fi
-    if [[ -n "$(git status --porcelain -- src CMakeLists.txt 2>/dev/null)" ]]; then
-        log_warn "Uncommitted changes under src/ — the existing image cannot contain them; pass --build-image if they are the change under test."
+        BACKENDS_VISIBLE=false
     fi
 fi
 
-# Record what server actually ran, independent of the checkout's commit.
-SERVER_IMAGE_ID=$(docker image inspect -f '{{.Id}}' ranvier:latest 2>/dev/null | sed 's/^sha256://' | cut -c1-12)
-SERVER_IMAGE_CREATED=$(docker image inspect -f '{{.Created}}' ranvier:latest 2>/dev/null)
-SERVER_IMAGE_SOURCE="existing"
-[[ "$BUILD_IMAGE" = true || "${DEBUG_BUILD:-}" == "true" || "${BUILT_FALLBACK:-false}" = true ]] && SERVER_IMAGE_SOURCE="built_from_checkout"
-[[ "${PULLED_FROM_GHCR:-false}" = true ]] && SERVER_IMAGE_SOURCE="ghcr_main"
+# What vLLM itself says it is, for the manifest and the compare header.
+if [[ "$BACKENDS_VISIBLE" = true ]]; then
+    RUNNING_VLLM=$(curl -sf --max-time 10 "http://${BACKEND_HOSTS[0]}:${BACKEND_PORTS[0]}/version" 2>/dev/null \
+        | sed -n 's/.*"version"[^"]*"\([^"]*\)".*/\1/p' || true)
+    if [[ -n "$RUNNING_VLLM" && "$RUNNING_VLLM" != "$VLLM_VERSION" ]]; then
+        log_warn "The backends run vLLM $RUNNING_VLLM, not $VLLM_VERSION; the manifest records $RUNNING_VLLM"
+        VLLM_VERSION="$RUNNING_VLLM"
+    fi
+fi
 
-# Build locust image unconditionally: the locustfiles are baked into the image
-# (Dockerfile.locust COPY), so reusing a stale image silently runs an outdated
-# workload. With layer caching this is a no-op when nothing changed.
-log_info "Building Locust image..."
-docker build -t ranvier-locust:latest -f tests/integration/Dockerfile.locust tests/integration/ > /dev/null 2>&1
-log_ok "Locust image ready"
+# -----------------------------------------------------------------------------
+# Settings of the Ranvier cluster (the servers read them from this environment)
+# -----------------------------------------------------------------------------
+
+log_header "Ranvier Settings"
 
 # Export multi-depth routing setting for docker-compose
 if [[ "$MULTI_DEPTH" = true ]]; then
@@ -1668,10 +1781,6 @@ if [[ -n "$HASH_STRATEGY" ]]; then
     log_info "Hash strategy: $HASH_STRATEGY"
 fi
 if [[ -n "$MISS_PLACEMENT" ]]; then
-    case "$MISS_PLACEMENT" in
-        hash|least_loaded) ;;
-        *) log_error "--miss-placement must be hash or least_loaded (got: $MISS_PLACEMENT)"; exit 1 ;;
-    esac
     export RANVIER_MISS_PLACEMENT="$MISS_PLACEMENT"
     log_info "Cache-miss placement: $MISS_PLACEMENT"
 fi
@@ -1683,29 +1792,24 @@ fi
 # to all three nodes; each backend's publisher port reaches every node through
 # Locust's POST /admin/backends?kv_events_port=... (KV_EVENTS_ARGS below), the
 # admin-API form of the static-YAML / K8s-annotation opt-in.
-KV_EVENTS_ARGS=""
+KV_EVENTS_ARGS=()
 if [[ "$KV_EVENTS" = true ]]; then
     export RANVIER_KV_EVENTS_ENABLED=true
     case "$KV_EVENTS_MATERIALIZE" in
-        "") ;;
         on)  export RANVIER_KV_EVENTS_MATERIALIZE=true ;;
         off) export RANVIER_KV_EVENTS_MATERIALIZE=false ;;
-        *) log_error "--kv-events-materialize must be on or off (got: $KV_EVENTS_MATERIALIZE)"; exit 1 ;;
     esac
     if [[ -n "$KV_EVENTS_DEPTH" ]]; then
-        [[ "$KV_EVENTS_DEPTH" =~ ^[0-9]+$ ]] || { log_error "--kv-events-depth must be an integer (got: $KV_EVENTS_DEPTH)"; exit 1; }
         export RANVIER_KV_EVENTS_MAX_INDEXED_TOKEN_DEPTH="$KV_EVENTS_DEPTH"
     fi
-    KV_EVENTS_ARGS="-e KV_EVENTS_PORT_START=$KV_EVENTS_PORT_START -e KV_EVENTS_REPLAY_PORT_START=$((KV_EVENTS_PORT_START + KV_EVENTS_REPLAY_OFFSET))"
+    KV_EVENTS_ARGS=(-e "KV_EVENTS_PORT_START=$KV_EVENTS_PORT_START" -e "KV_EVENTS_REPLAY_PORT_START=$((KV_EVENTS_PORT_START + KV_EVENTS_REPLAY_OFFSET))")
     log_info "Native KV events: vLLM --kv-events-config zmq on ports ${KV_EVENTS_PORT_START}-$((KV_EVENTS_PORT_START + NUM_BACKENDS - 1)) (replay +${KV_EVENTS_REPLAY_OFFSET}); RANVIER_KV_EVENTS_ENABLED=true"
     if [[ "$SKIP_VLLM" = true || ${#VLLM_ENDPOINTS[@]} -gt 0 ]]; then
         log_warn "--kv-events with externally managed vLLM: backend i must already publish on port $((KV_EVENTS_PORT_START))+i-1 of its own host (--kv-events-config), or the subscriber connects to nothing and the compare header shows router_native_kv_ops_total=0."
     fi
 fi
-# --replication: replication by diversion (BACKLOG section 28). Validated here
-# because an out-of-range value fails the servers' config validation at start.
+# --replication: replication by diversion (BACKLOG section 28).
 if [[ -n "$REPLICATION" ]]; then
-    [[ "$REPLICATION" =~ ^[0-9]+$ && "$REPLICATION" -le 64 ]] || { log_error "--replication must be an integer 0..64 (got: $REPLICATION)"; exit 1; }
     export RANVIER_REPLICATION_MAX_HOLDERS="$REPLICATION"
     log_info "Replication by diversion: max_holders=$REPLICATION (RANVIER_REPLICATION_MAX_HOLDERS)"
     if [[ "$REPLICATION" -ge 1 && "$KV_EVENTS" != true ]]; then
@@ -1723,11 +1827,7 @@ resolve_hf_tokenizer() {
     local snapshots="$hub/models--${1//\//--}/snapshots"
     ls -t "$snapshots"/*/tokenizer.json 2>/dev/null | head -1
 }
-case "$CHAT_TEMPLATE" in
-    "") ;;
-    none|llama3|chatml|mistral|llama2|codellama|kimi) export RANVIER_CHAT_TEMPLATE_FORMAT="$CHAT_TEMPLATE" ;;
-    *) log_error "--chat-template must be none, llama3, chatml, mistral, llama2, codellama or kimi (got: $CHAT_TEMPLATE)"; exit 1 ;;
-esac
+[[ -n "$CHAT_TEMPLATE" ]] && export RANVIER_CHAT_TEMPLATE_FORMAT="$CHAT_TEMPLATE"
 if [[ -z "$TOKENIZER" && "$KV_EVENTS" = true ]]; then
     TOKENIZER="$(resolve_hf_tokenizer "$MODEL")"
     if [[ -n "$TOKENIZER" ]]; then
@@ -1737,7 +1837,6 @@ if [[ -z "$TOKENIZER" && "$KV_EVENTS" = true ]]; then
     fi
 fi
 if [[ -n "$TOKENIZER" ]]; then
-    [[ -f "$TOKENIZER" ]] || { log_error "--tokenizer: not a file: $TOKENIZER"; exit 1; }
     export RANVIER_TOKENIZER_HOST_FILE="$(readlink -f "$TOKENIZER")"
     export RANVIER_TOKENIZER_PATH="/app/tokenizer/tokenizer.json"
 fi
@@ -1760,6 +1859,17 @@ if [[ -n "$CACHE_RESIDENCY_THRESHOLD" ]]; then
     export RANVIER_CACHE_RESIDENCY_THRESHOLD="$CACHE_RESIDENCY_THRESHOLD"
     log_info "Cache-residency threshold: $CACHE_RESIDENCY_THRESHOLD"
 fi
+# The scheduler runs in the servers, so they need the setting when they start.
+if [[ "$PRIORITY_QUEUE" = true ]]; then
+    export RANVIER_BACKPRESSURE_ENABLE_PRIORITY_QUEUE=true
+    log_info "Priority queue scheduler enabled; Locust simulates agents"
+fi
+# Only the variables named in the compose file reach the containers.
+for var in $(compgen -e | grep '^RANVIER_' || true); do
+    if ! grep -q "\${$var[:}]" docker-compose.benchmark-real.yml; then
+        log_warn "$var is set, but docker-compose.benchmark-real.yml doesn't pass it to the servers: it has NO effect"
+    fi
+done
 
 # Effective routing config the server is about to launch with. Printed at
 # second 0 so a misconfigured load-aware experiment is caught immediately
@@ -1778,7 +1888,9 @@ KV_CACHE_TOKENS_MIN=""
 capture_kv_capacity() {
     local json="" sep="" i tokens blocks
     for ((i=0; i<NUM_BACKENDS; i++)); do
-        local log="/tmp/vllm_gpu${i}.log"
+        # With --skip-vllm these files, if any, are left over from an earlier run.
+        [[ "$SKIP_VLLM" = true ]] && break
+        local log="${VLLM_LOG_DIR}/vllm_gpu${i}.log"
         [[ -f "$log" ]] || continue
         tokens=$(grep -oE 'GPU KV cache size: *[0-9,]+ tokens' "$log" | tail -1 | grep -oE '[0-9,]+ tokens' | tr -d ', tokens' || true)
         if [[ -z "$tokens" ]]; then
@@ -1798,7 +1910,7 @@ capture_kv_capacity
 # of LARGE_PREFIX_MIN..MAX tokens (locustfile defaults 50, 2000..8000; the
 # --prefix-max-tokens flag raises MAX). Mean size x count, as an estimate.
 _WS_MIN="${LARGE_PREFIX_MIN_TOKENS:-2000}"
-_WS_MAX="${PREFIX_MAX_TOKENS:-${LARGE_PREFIX_MAX_TOKENS:-8000}}"
+_WS_MAX="${LARGE_PREFIX_MAX_TOKENS:-8000}"
 PREFIX_WORKING_SET_TOKENS=$(( ${NUM_LARGE_PREFIXES:-50} * (_WS_MIN + _WS_MAX) / 2 ))
 
 log_header "Effective Routing Config"
@@ -1806,24 +1918,9 @@ log_info "RANVIER_ROUTING_MODE          = ${RANVIER_ROUTING_MODE:-prefix} (defau
 log_info "RANVIER_LOAD_AWARE_ROUTING    = ${RANVIER_LOAD_AWARE_ROUTING}"
 log_info "RANVIER_LOAD_IMBALANCE_FACTOR = ${RANVIER_LOAD_IMBALANCE_FACTOR:-2.0 (compose default)}"
 log_info "RANVIER_LOAD_IMBALANCE_FLOOR  = ${RANVIER_LOAD_IMBALANCE_FLOOR:-2 (compose default)}"
-# The divert allowance depends on the hash strategy (router_service.cpp
-# compute_load_allowance): factor/floor apply only under jump/modular; the
-# shipped default bounded_load uses epsilon, p2c uses its load bias. A run
-# labelled "factor 3.0 / floor 4" under bounded_load measured the defaults —
-# so refuse that combination instead of recording a mislabelled experiment.
-EFFECTIVE_HASH_STRATEGY="${RANVIER_HASH_STRATEGY:-bounded_load}"
 log_info "RANVIER_HASH_STRATEGY         = ${RANVIER_HASH_STRATEGY:-bounded_load (compose default)}"
-log_info "RANVIER_BOUNDED_LOAD_EPSILON  = ${RANVIER_BOUNDED_LOAD_EPSILON:-0.25 (compose default)}"
-case "$EFFECTIVE_HASH_STRATEGY" in
-    jump|modular) ;;
-    *)
-        if [[ -n "${RANVIER_LOAD_IMBALANCE_FACTOR:-}" || -n "${RANVIER_LOAD_IMBALANCE_FLOOR:-}" ]]; then
-            log_error "--load-imbalance-factor/--load-imbalance-floor have NO effect under hash strategy '$EFFECTIVE_HASH_STRATEGY'."
-            log_error "Use --bounded-load-epsilon (bounded_load), or add --hash-strategy jump so factor/floor apply."
-            exit 1
-        fi
-        ;;
-esac
+log_info "RANVIER_BOUNDED_LOAD_EPSILON  = ${RANVIER_BOUNDED_LOAD_EPSILON:-1.0 (compose default)}"
+log_info "RANVIER_MISS_PLACEMENT        = ${RANVIER_MISS_PLACEMENT:-least_loaded (compose default)}"
 # Residency routing (#527) is a SECOND diversion mechanism, on by default
 # (threshold 0.2). It is NOT controlled by --no-load-aware — only by
 # --cache-residency-threshold (or the env var; 0.0 disables). Surfaced here
@@ -1882,13 +1979,7 @@ if [[ "$CPUSET_OVERRIDE" == "off" ]]; then
     # Unset so docker-compose falls back to no restriction
     unset RANVIER_CPUSET_1 RANVIER_CPUSET_2 RANVIER_CPUSET_3
 elif [[ -n "$CPUSET_OVERRIDE" ]]; then
-    # Manual override: expect "0-7,8-15,16-23"
-    IFS=',' read -ra CPUSETS <<< "$CPUSET_OVERRIDE"
-    if [[ ${#CPUSETS[@]} -ne 3 ]]; then
-        log_error "--cpuset requires exactly 3 comma-separated ranges (got ${#CPUSETS[@]})"
-        log_error "Example: --cpuset 0-7,8-15,16-23"
-        exit 1
-    fi
+    # Manual override, split and checked with the other arguments
     export RANVIER_CPUSET_1="${CPUSETS[0]}"
     export RANVIER_CPUSET_2="${CPUSETS[1]}"
     export RANVIER_CPUSET_3="${CPUSETS[2]}"
@@ -1911,17 +2002,13 @@ elif command -v numactl &> /dev/null; then
     done < <(numactl --hardware 2>/dev/null)
 
     if (( BEST_COUNT >= TOTAL_CORES_NEEDED )); then
-        # Take first 24 cores from the best NUMA node
-        C1_START=${BEST_CPUS[0]}
-        C1_END=${BEST_CPUS[$((CORES_PER_NODE - 1))]}
-        C2_START=${BEST_CPUS[$CORES_PER_NODE]}
-        C2_END=${BEST_CPUS[$((CORES_PER_NODE * 2 - 1))]}
-        C3_START=${BEST_CPUS[$((CORES_PER_NODE * 2))]}
-        C3_END=${BEST_CPUS[$((CORES_PER_NODE * 3 - 1))]}
-        export RANVIER_CPUSET_1="${C1_START}-${C1_END}"
-        export RANVIER_CPUSET_2="${C2_START}-${C2_END}"
-        export RANVIER_CPUSET_3="${C3_START}-${C3_END}"
-        log_ok "CPU pinning (auto, NUMA node $BEST_NODE): node1=${C1_START}-${C1_END} node2=${C2_START}-${C2_END} node3=${C3_START}-${C3_END}"
+        # Take the first 24 cores of the best NUMA node. Their numbers need not be
+        # consecutive (often every second one), so they are listed one by one.
+        for ((n=0; n<3; n++)); do
+            CPUS=$(IFS=,; echo "${BEST_CPUS[*]:$((n * CORES_PER_NODE)):$CORES_PER_NODE}")
+            export "RANVIER_CPUSET_$((n+1))=$CPUS"
+        done
+        log_ok "CPU pinning (auto, NUMA node $BEST_NODE): node1=$RANVIER_CPUSET_1 node2=$RANVIER_CPUSET_2 node3=$RANVIER_CPUSET_3"
     else
         log_warn "NUMA node $BEST_NODE has only $BEST_COUNT cores (need $TOTAL_CORES_NEEDED). Using defaults 0-7, 8-15, 16-23."
     fi
@@ -1930,38 +2017,7 @@ else
     log_info "Install numactl for NUMA-aware auto-pinning: apt install numactl"
 fi
 
-# Start Ranvier nodes
-log_info "Starting Ranvier nodes..."
 log_info "Routing DB is a container-local tmpfs (RANVIER_DB_PATH in the compose file): no routes or backends carry over from earlier runs or arms."
-$DOCKER_COMPOSE -f docker-compose.benchmark-real.yml -p ranvier-benchmark-real up -d ranvier1 ranvier2 ranvier3 2>/dev/null
-
-# Wait for Ranvier to be healthy
-MAX_WAIT=60
-ELAPSED=0
-while [[ $ELAPSED -lt $MAX_WAIT ]]; do
-    HEALTHY=0
-    for node in ranvier-bench1 ranvier-bench2 ranvier-bench3; do
-        if docker exec "$node" curl -sf http://localhost:9180/metrics > /dev/null 2>&1; then
-            HEALTHY=$((HEALTHY + 1))
-        fi
-    done
-
-    if [[ $HEALTHY -eq 3 ]]; then
-        break
-    fi
-
-    sleep 2
-    ELAPSED=$((ELAPSED + 2))
-done
-
-if [[ $HEALTHY -eq 3 ]]; then
-    log_ok "ranvier-bench1 (172.29.2.1:8080)"
-    log_ok "ranvier-bench2 (172.29.2.2:8080)"
-    log_ok "ranvier-bench3 (172.29.2.3:8080)"
-else
-    log_error "Ranvier cluster did not become healthy"
-    exit 1
-fi
 
 # -----------------------------------------------------------------------------
 # Run manifest
@@ -1994,7 +2050,9 @@ write_manifest() {
         # The server that actually ran. "commit" above is the CHECKOUT; the
         # image may be older (reused) or built from main (GHCR). Readers must
         # not infer the server's code from "commit" when source != built_from_checkout.
-        printf '  "server_image": { "id": "%s", "created": "%s", "source": "%s", "stale_override": %s },\n' \
+        printf '  "server_image": { "ref": "%s", "tags": "%s", "digests": "%s",\n' \
+            "$(_json_escape "$SERVER_IMAGE_REF")" "$(_json_escape "$SERVER_IMAGE_TAGS")" "$(_json_escape "$SERVER_IMAGE_DIGESTS")"
+        printf '                    "id": "%s", "created": "%s", "source": "%s", "stale_override": %s },\n' \
             "$(_json_escape "${SERVER_IMAGE_ID:-unknown}")" "$(_json_escape "${SERVER_IMAGE_CREATED:-unknown}")" \
             "$(_json_escape "${SERVER_IMAGE_SOURCE:-unknown}")" "$([[ "${ALLOW_STALE_IMAGE:-false}" = true ]] && echo true || echo false)"
         printf '  "host": "%s",\n' "$(_json_escape "$host")"
@@ -2002,6 +2060,10 @@ write_manifest() {
         printf '  "vllm_version": "%s",\n' "$(_json_escape "$VLLM_VERSION")"
         printf '  "hardware": { "gpu_name": "%s", "gpu_count": "%s" },\n' \
             "$(_json_escape "${GPU_NAME:-unknown}")" "${TOTAL_GPUS:-0}"
+        # How the run was made. "kv_reset" is <backends that did it>/<all backends>, or "off".
+        printf '  "procedure": { "arm_order": "%s", "warmup": "%s", "kv_reset": "%s", "stop_timeout_s": "%s", "max_bad_request_rate_pct": "%s" },\n' \
+            "$([[ "$COMPARE" = true ]] && echo "$ORDER" || echo single)" "$WARMUP" "$(_json_escape "${KV_RESET_ACKED:-off}")" \
+            "$STOP_TIMEOUT" "$MAX_BAD_RATE"
         # KV-cache regime: per-backend capacity from vLLM's startup log beside the
         # prefix working set the workload keeps hot (see capture_kv_capacity).
         printf '  "regime": { "kv_cache_tokens_per_backend": %s, "kv_cache_tokens_min": %s, "prefix_working_set_tokens_est": %s },\n' \
@@ -2054,6 +2116,14 @@ write_manifest() {
         printf '    "prefix_seed": "%s",\n' "$(_json_escape "${PREFIX_SEED:-42}")"
         printf '    "max_output_tokens": "%s",\n' "$(_json_escape "${MAX_TOKENS:-}")"
         printf '    "pacing_s": "%s",\n' "$(_json_escape "${PACING_S:-0}")"
+        printf '    "prefix_min_tokens": "%s",\n' "$(_json_escape "${LARGE_PREFIX_MIN_TOKENS:-2000}")"
+        printf '    "prefix_max_tokens": "%s",\n' "$(_json_escape "${LARGE_PREFIX_MAX_TOKENS:-8000}")"
+        printf '    "prompt_file": "%s",\n' "$(_json_escape "${PROMPT_FILE:+$(basename "$PROMPT_FILE") sha256:$PROMPT_FILE_SHA}")"
+        printf '    "prompt_sampling": "%s",\n' "$(_json_escape "${PROMPT_FILE:+${PROMPT_SAMPLING:-random}}")"
+        printf '    "simulate_agents": "%s",\n' "$PRIORITY_QUEUE"
+        printf '    "tensor_parallel": "%s",\n' "$TP_SIZE"
+        printf '    "gpu_memory_utilization": "%s",\n' "$(_json_escape "$([[ "$SKIP_VLLM" = true ]] && echo external || echo "$GPU_MEM_UTIL")")"
+        printf '    "max_model_len": "%s",\n' "$(_json_escape "$([[ "$SKIP_VLLM" = true ]] && echo external || echo "${MAX_MODEL_LEN:-model default}")")"
         printf '    "client_tokenize": "%s"' "$client_tok"
         if [[ "$PROMPT_DIST" == "churn" ]]; then
             printf ',\n    "churn": { "universe": "%s", "active": "%s", "rotation_step": "%s", "rotation_seconds": "%s", "seed": "%s" }\n' \
@@ -2068,6 +2138,73 @@ write_manifest() {
         printf '  }\n'
         printf '}\n'
     } > "$dir/manifest.json"
+}
+
+# -----------------------------------------------------------------------------
+# Shared by the warm-up and both arms
+# -----------------------------------------------------------------------------
+
+# Everything the load generator is told, so the warm-up and the arms can't differ by
+# accident. A workload setting is passed on only when it is set: locustfile_real.py
+# owns the defaults. Usage: build_locust_env <routing mode>, then "${LOCUST_ENV[@]}".
+build_locust_env() {
+    local mode="$1" name
+    LOCUST_ENV=(
+        -e "NUM_BACKENDS=$NUM_BACKENDS"
+        -e "VLLM_MODEL=$MODEL"
+        -e "RANVIER_ROUTING_MODE=$mode"
+        -e "BENCHMARK_MODE=$mode"
+        -e "PROMPT_DISTRIBUTION=$PROMPT_DIST"
+        -e "SHARED_PREFIX_RATIO=$PREFIX_RATIO"
+        -e "CLIENT_TOKENIZE=$CLIENT_TOKENIZE"
+        -e "MAX_OUTPUT_TOKENS=$MAX_TOKENS"
+        -e "MAX_BAD_REQUEST_RATE_PCT=$MAX_BAD_RATE"
+        -e "BENCH_PACING_S=${PACING_S:-0}"
+        -e "SIMULATE_AGENTS=$PRIORITY_QUEUE"
+        "${BACKEND_ARGS[@]}"
+        "${KV_EVENTS_ARGS[@]}"
+    )
+    [[ -n "${HF_TOKEN:-}" ]] && LOCUST_ENV+=(-e HF_TOKEN)  # by name: "ps" shows arguments
+    if [[ -n "$PROMPT_FILE" ]]; then
+        LOCUST_ENV+=(-v "$PROMPT_FILE:/mnt/locust/prompts/custom_prompts.jsonl:ro"
+                     -e "PROMPT_FILE=/mnt/locust/prompts/custom_prompts.jsonl")
+    fi
+    for name in PROMPT_SAMPLING NUM_LARGE_PREFIXES PREFIX_SEED LARGE_PREFIX_MIN_TOKENS \
+                LARGE_PREFIX_MAX_TOKENS CHURN_PREFIX_UNIVERSE CHURN_ACTIVE_PREFIXES \
+                CHURN_ROTATION_SECONDS CHURN_ROTATION_STEP CHURN_SEED P99_LATENCY_THRESHOLD_MS; do
+        [[ -n "${!name:-}" ]] && LOCUST_ENV+=(-e "$name=${!name}")
+    done
+    return 0
+}
+
+# Prints what is wrong with the vLLM backends; nothing when all of them answer.
+# An arm that loses a backend compares 7 GPUs with 8.
+vllm_problems() {
+    local i found=""
+    [[ "$BACKENDS_VISIBLE" = true ]] || return 0
+    for ((i=0; i<NUM_BACKENDS; i++)); do
+        if [[ -n "${VLLM_PIDS[$i]:-}" ]] && ! kill -0 "${VLLM_PIDS[$i]}" 2>/dev/null; then
+            found+="${found:+, }vLLM backend $((i+1)) has exited"
+        elif ! curl -sf --connect-timeout 5 --max-time 30 \
+                "http://${BACKEND_HOSTS[$i]}:${BACKEND_PORTS[$i]}/health" > /dev/null 2>&1; then
+            found+="${found:+, }vLLM backend $((i+1)) does not answer /health"
+        fi
+    done
+    echo "$found"
+}
+
+# Prints "<rate in percent> <failed> <incomplete> <all>" from an arm's stats block.
+bad_request_rate() {
+    python3 - "$1" 2>/dev/null <<'PY'
+import json, sys
+stats = None
+with open(sys.argv[1], errors="replace") as log:
+    for line in log:
+        if "BENCHMARK_STATS_JSON:" in line:
+            stats = json.loads(line.split("BENCHMARK_STATS_JSON:", 1)[1])
+failed, incomplete, total = (stats[k] for k in ("failed_requests", "incomplete_requests", "total_requests"))
+print(f"{100.0 * (failed + incomplete) / total if total else 100.0:.2f} {failed} {incomplete} {total}")
+PY
 }
 
 # -----------------------------------------------------------------------------
@@ -2125,89 +2262,30 @@ run_benchmark() {
     TIMESTAMP=$(date +%Y%m%d_%H%M%S)
     REPORT_DIR="${OUTPUT_DIR}/${TIMESTAMP}_${TOTAL_GPUS}gpu_${ROUTING_MODE}"
     mkdir -p "$REPORT_DIR"
+    chmod a+rwx "$REPORT_DIR"  # Locust writes into it with its own user id
+    local REPORT_DIR_ABS
+    REPORT_DIR_ABS="$(cd "$REPORT_DIR" && pwd)"
 
     # Self-describing run manifest (commit, argv, effective config, workload knobs).
     write_manifest "$REPORT_DIR" "$ROUTING_MODE"
 
-    # Set environment for locust
-    export NUM_BACKENDS="$NUM_BACKENDS"
-    export VLLM_MODEL="$MODEL"
-    export RANVIER_ROUTING_MODE="$ROUTING_MODE"
-    export PROMPT_DISTRIBUTION="$PROMPT_DIST"
-    export SHARED_PREFIX_RATIO="$PREFIX_RATIO"
-    [[ -n "$PREFIX_MAX_TOKENS" ]] && export LARGE_PREFIX_MAX_TOKENS="$PREFIX_MAX_TOKENS"
-    [[ -n "$PROMPT_FILE" ]] && export PROMPT_FILE
-
-    # Export backend configuration
-    for ((i=1; i<=NUM_BACKENDS; i++)); do
-        if [[ ${#VLLM_ENDPOINTS[@]} -gt 0 ]]; then
-            # Use explicit endpoints
-            ENDPOINT="${VLLM_ENDPOINTS[$((i-1))]}"
-            HOST="${ENDPOINT%:*}"
-            PORT="${ENDPOINT#*:}"
-        elif [[ "$SKIP_VLLM" = true ]]; then
-            # Use host + sequential ports
-            HOST="$VLLM_HOST"
-            PORT=$((DEFAULT_VLLM_PORT_START + i - 1))
-        else
-            # Local vLLM via Docker network
-            HOST="host.docker.internal"
-            PORT=$((DEFAULT_VLLM_PORT_START + i - 1))
-        fi
-        export "BACKEND${i}_IP=$HOST"
-        export "BACKEND${i}_PORT=$PORT"
-    done
-
-    # Build backend env args for docker compose
-    BACKEND_ARGS=""
-    for ((i=1; i<=NUM_BACKENDS; i++)); do
-        if [[ ${#VLLM_ENDPOINTS[@]} -gt 0 ]]; then
-            ENDPOINT="${VLLM_ENDPOINTS[$((i-1))]}"
-            HOST="${ENDPOINT%:*}"
-            PORT="${ENDPOINT#*:}"
-        elif [[ "$SKIP_VLLM" = true ]]; then
-            HOST="$VLLM_HOST"
-            PORT=$((DEFAULT_VLLM_PORT_START + i - 1))
-        else
-            HOST="host.docker.internal"
-            PORT=$((DEFAULT_VLLM_PORT_START + i - 1))
-        fi
-        BACKEND_ARGS+=" -e BACKEND${i}_IP=$HOST -e BACKEND${i}_PORT=$PORT"
-    done
-
-    # Convert CLIENT_TOKENIZE bash boolean to env var value
-    CLIENT_TOKENIZE_VAL="false"
-    [[ "$CLIENT_TOKENIZE" = true ]] && CLIENT_TOKENIZE_VAL="true"
-
-    # Build prompt file args (volume mount + env var) if specified
-    PROMPT_FILE_ARGS=""
-    if [[ -n "$PROMPT_FILE" ]]; then
-        # Get absolute path for mounting
-        PROMPT_FILE_ABS="$(cd "$(dirname "$PROMPT_FILE")" && pwd)/$(basename "$PROMPT_FILE")"
-        PROMPT_FILE_ARGS="-v $PROMPT_FILE_ABS:/mnt/locust/prompts/custom_prompts.jsonl:ro -e PROMPT_FILE=/mnt/locust/prompts/custom_prompts.jsonl"
+    local PROBLEMS i
+    PROBLEMS=$(vllm_problems)
+    if [[ -n "$PROBLEMS" ]]; then
+        echo "before the arm: $PROBLEMS" > "$REPORT_DIR/FAILED"
+        log_error "Arm '$ROUTING_MODE' not started: $PROBLEMS (see ${VLLM_LOG_DIR}/vllm_gpu*.log)" >&2
+        echo "$REPORT_DIR"
+        return 1
+    fi
+    # vLLM keeps writing to one log per backend; this arm's part starts here.
+    local VLLM_LOG_START=()
+    if [[ "$SKIP_VLLM" != true ]]; then
+        for ((i=0; i<NUM_BACKENDS; i++)); do
+            VLLM_LOG_START[i]=$(stat -c %s "${VLLM_LOG_DIR}/vllm_gpu${i}.log" 2>/dev/null || echo 0)
+        done
     fi
 
-    PREFIX_MAX_ARGS=""
-    [[ -n "$PREFIX_MAX_TOKENS" ]] && PREFIX_MAX_ARGS="-e LARGE_PREFIX_MAX_TOKENS=$PREFIX_MAX_TOKENS"
-
-    # Forward NUM_LARGE_PREFIXES to the workload ONLY when the caller set it.
-    # locustfile_real.py is the single source of truth for the default (50, chosen
-    # because with N backends a pool <= N pigeonholes every prefix onto <= N backends
-    # under pure affinity — the false "regression" of the May 2026 investigation).
-    # Not re-defaulting here avoids a second, drift-prone copy of that constant.
-    # Set NUM_LARGE_PREFIXES=5 in the environment only to stress prefix concentration.
-    NUM_PREFIXES_ARGS=""
-    [[ -n "$NUM_LARGE_PREFIXES" ]] && NUM_PREFIXES_ARGS="-e NUM_LARGE_PREFIXES=$NUM_LARGE_PREFIXES"
-    [[ -n "$PREFIX_SEED" ]] && NUM_PREFIXES_ARGS+=" -e PREFIX_SEED=$PREFIX_SEED"
-
-    # Forward churn-workload knobs (read by locustfile_real.py; only meaningful with
-    # --prompt-dist churn) ONLY when explicitly set — the locustfile owns the defaults.
-    CHURN_ARGS=""
-    [[ -n "$CHURN_PREFIX_UNIVERSE" ]]  && CHURN_ARGS+=" -e CHURN_PREFIX_UNIVERSE=$CHURN_PREFIX_UNIVERSE"
-    [[ -n "$CHURN_ACTIVE_PREFIXES" ]]  && CHURN_ARGS+=" -e CHURN_ACTIVE_PREFIXES=$CHURN_ACTIVE_PREFIXES"
-    [[ -n "$CHURN_ROTATION_SECONDS" ]] && CHURN_ARGS+=" -e CHURN_ROTATION_SECONDS=$CHURN_ROTATION_SECONDS"
-    [[ -n "$CHURN_ROTATION_STEP" ]]    && CHURN_ARGS+=" -e CHURN_ROTATION_STEP=$CHURN_ROTATION_STEP"
-    [[ -n "$CHURN_SEED" ]]             && CHURN_ARGS+=" -e CHURN_SEED=$CHURN_SEED"
+    build_locust_env "$ROUTING_MODE"
 
     # Run locust via docker compose
     # Mount report dir as volume so files persist after container exits
@@ -2243,38 +2321,22 @@ run_benchmark() {
     echo "# Format: container_name,mem_usage" >> "$MEM_LOG"
     echo "# START $(date -Iseconds)" >> "$MEM_LOG"
     docker stats --no-stream --format '{{.Name}},{{.MemUsage}}' 2>/dev/null | grep ranvier >> "$MEM_LOG" || true
+    # Its output goes nowhere: run_benchmark is called as $(...), which would otherwise
+    # wait for the sampler's last sleep. It ends by itself when this script is gone.
     (
-        while true; do
-            sleep 30
+        while sleep 30; kill -0 "$$" 2>/dev/null; do
             echo "# SAMPLE $(date -Iseconds)" >> "$MEM_LOG"
             docker stats --no-stream --format '{{.Name}},{{.MemUsage}}' 2>/dev/null | grep ranvier >> "$MEM_LOG" || true
         done
-    ) &
+    ) < /dev/null > /dev/null 2>&1 &
     MEM_SAMPLER_PID=$!
     log_info "Memory sampler started (PID: $MEM_SAMPLER_PID, log: $MEM_LOG)" >&2
 
     # Note: Output to stderr (via tee /dev/stderr) so it displays when run_benchmark is called with $()
     $DOCKER_COMPOSE -f docker-compose.benchmark-real.yml -p ranvier-benchmark-real \
         --profile benchmark run --rm \
-        -v "$PWD/$REPORT_DIR:/mnt/locust/output" \
-        -e NUM_BACKENDS="$NUM_BACKENDS" \
-        -e VLLM_MODEL="$MODEL" \
-        -e RANVIER_ROUTING_MODE="$ROUTING_MODE" \
-        -e BENCHMARK_MODE="$ROUTING_MODE" \
-        -e PROMPT_DISTRIBUTION="$PROMPT_DIST" \
-        -e SHARED_PREFIX_RATIO="$PREFIX_RATIO" \
-        -e CLIENT_TOKENIZE="$CLIENT_TOKENIZE_VAL" \
-        -e MAX_OUTPUT_TOKENS="$MAX_TOKENS" \
-        -e BENCH_PACING_S="${PACING_S:-0}" \
-        -e HF_TOKEN="${HF_TOKEN:-}" \
-        -e RANVIER_BACKPRESSURE_ENABLE_PRIORITY_QUEUE="$PRIORITY_QUEUE" \
-        -e SIMULATE_AGENTS="$( [[ "$PRIORITY_QUEUE" = true ]] && echo true || echo false )" \
-        $BACKEND_ARGS \
-        $PROMPT_FILE_ARGS \
-        $PREFIX_MAX_ARGS \
-        $NUM_PREFIXES_ARGS \
-        $CHURN_ARGS \
-        $KV_EVENTS_ARGS \
+        -v "$REPORT_DIR_ABS:/mnt/locust/output" \
+        "${LOCUST_ENV[@]}" \
         locust \
         --headless \
         --users "$USERS" \
@@ -2348,17 +2410,35 @@ run_benchmark() {
         [[ -s "$REPORT_DIR/prometheus_metrics.txt" ]] || rm -f "$REPORT_DIR/prometheus_metrics.txt"
     fi
 
-    # Arm validity. A crashed locust (no stats block), or a server running a
-    # different routing mode than the arm's label, must not reach compare or
-    # aggregate as a "pass". Locust's own exit code is NOT by itself a failure:
-    # it exits 1 whenever any request errored or its P99 check tripped, both of
-    # which are measurements, not crashes. It is recorded for the log.
+    if [[ "$SKIP_VLLM" != true ]]; then
+        for ((i=0; i<NUM_BACKENDS; i++)); do
+            tail -c "+$((VLLM_LOG_START[i] + 1))" "${VLLM_LOG_DIR}/vllm_gpu${i}.log" 2>/dev/null \
+                | gzip > "$REPORT_DIR/vllm_gpu${i}.log.gz" || true
+        done
+    fi
+
+    # Arm validity. A crashed locust (no stats block), a server running a different
+    # routing mode than the arm's label, a lost backend or too many failed requests
+    # must not reach compare or aggregate as a "pass". Locust's own exit code is NOT
+    # by itself a failure: it also exits 1 when its P99 check tripped, which is a
+    # measurement. It is recorded for the log.
     local ARM_FAILURE=""
     if ! grep -q "BENCHMARK_STATS_JSON:" "$REPORT_DIR/benchmark.log" 2>/dev/null; then
         ARM_FAILURE="no BENCHMARK_STATS_JSON in benchmark.log (locust exit ${LOCUST_RC:-?})"
     fi
     if grep -q "ROUTING MODE MISMATCH" "$REPORT_DIR/benchmark.log" 2>/dev/null; then
         ARM_FAILURE="${ARM_FAILURE:+$ARM_FAILURE; }server routing mode != arm label '$ROUTING_MODE' (ROUTING MODE MISMATCH in log)"
+    fi
+    PROBLEMS=$(vllm_problems)
+    [[ -n "$PROBLEMS" ]] && ARM_FAILURE="${ARM_FAILURE:+$ARM_FAILURE; }after the arm: $PROBLEMS"
+    local BAD_RATE BAD_FAILED BAD_INCOMPLETE BAD_TOTAL
+    if [[ -z "$ARM_FAILURE" ]]; then
+        read -r BAD_RATE BAD_FAILED BAD_INCOMPLETE BAD_TOTAL < <(bad_request_rate "$REPORT_DIR/benchmark.log") || true
+        if [[ -z "$BAD_RATE" ]]; then
+            ARM_FAILURE="the stats block in benchmark.log can't be read"
+        elif awk -v rate="$BAD_RATE" -v limit="$MAX_BAD_RATE" 'BEGIN { exit !(rate > limit) }'; then
+            ARM_FAILURE="${BAD_RATE}% of $BAD_TOTAL requests failed ($BAD_FAILED) or stayed incomplete ($BAD_INCOMPLETE); the limit is ${MAX_BAD_RATE}% (--max-bad-rate). The end of benchmark.log lists the reasons"
+        fi
     fi
     if [[ -n "$ARM_FAILURE" ]]; then
         echo "$ARM_FAILURE" > "$REPORT_DIR/FAILED"
@@ -2368,8 +2448,9 @@ run_benchmark() {
         return 1
     fi
     if [[ "${LOCUST_RC:-0}" -ne 0 ]]; then
-        log_warn "locust exited ${LOCUST_RC} (request errors or its own P99 check); stats block present, arm kept." >&2
+        log_warn "locust exited ${LOCUST_RC} (its own P99 or request check); stats block present, arm kept." >&2
     fi
+    log_info "Requests: $BAD_TOTAL, failed $BAD_FAILED, incomplete $BAD_INCOMPLETE (${BAD_RATE}%)" >&2
 
     log_ok "Results saved to: $REPORT_DIR/" >&2
 
@@ -2405,74 +2486,13 @@ run_warmup() {
     # Manifest for the warm-up dir too (in the arm's routing mode).
     write_manifest "$WARMUP_DIR" "$WARMUP_MODE"
 
-    # Build backend env args
-    BACKEND_ARGS=""
-    for ((i=1; i<=NUM_BACKENDS; i++)); do
-        if [[ ${#VLLM_ENDPOINTS[@]} -gt 0 ]]; then
-            ENDPOINT="${VLLM_ENDPOINTS[$((i-1))]}"
-            HOST="${ENDPOINT%:*}"
-            PORT="${ENDPOINT#*:}"
-        elif [[ "$SKIP_VLLM" = true ]]; then
-            HOST="$VLLM_HOST"
-            PORT=$((DEFAULT_VLLM_PORT_START + i - 1))
-        else
-            HOST="host.docker.internal"
-            PORT=$((DEFAULT_VLLM_PORT_START + i - 1))
-        fi
-        BACKEND_ARGS+=" -e BACKEND${i}_IP=$HOST -e BACKEND${i}_PORT=$PORT"
-    done
-
-    # Convert CLIENT_TOKENIZE bash boolean to env var value
-    CLIENT_TOKENIZE_VAL="false"
-    [[ "$CLIENT_TOKENIZE" = true ]] && CLIENT_TOKENIZE_VAL="true"
-
-    # Build prompt file args (volume mount + env var) if specified
-    PROMPT_FILE_ARGS=""
-    if [[ -n "$PROMPT_FILE" ]]; then
-        PROMPT_FILE_ABS="$(cd "$(dirname "$PROMPT_FILE")" && pwd)/$(basename "$PROMPT_FILE")"
-        PROMPT_FILE_ARGS="-v $PROMPT_FILE_ABS:/mnt/locust/prompts/custom_prompts.jsonl:ro -e PROMPT_FILE=/mnt/locust/prompts/custom_prompts.jsonl"
-    fi
-
-    PREFIX_MAX_ARGS=""
-    [[ -n "$PREFIX_MAX_TOKENS" ]] && PREFIX_MAX_ARGS="-e LARGE_PREFIX_MAX_TOKENS=$PREFIX_MAX_TOKENS"
-
-    # Match the main run's prefix count so warm-up primes the same prefix set.
-    # Forward only when set; unset means both warm-up and main run inherit the
-    # locustfile default (50), so the two stay identically primed either way.
-    NUM_PREFIXES_ARGS=""
-    [[ -n "$NUM_LARGE_PREFIXES" ]] && NUM_PREFIXES_ARGS="-e NUM_LARGE_PREFIXES=$NUM_LARGE_PREFIXES"
-    [[ -n "$PREFIX_SEED" ]] && NUM_PREFIXES_ARGS+=" -e PREFIX_SEED=$PREFIX_SEED"
-
-    # Match the main run's churn knobs so warm-up exercises the same universe
-    # (CHURN_SEED makes the prefix content identical). Forward only when set.
-    CHURN_ARGS=""
-    [[ -n "$CHURN_PREFIX_UNIVERSE" ]]  && CHURN_ARGS+=" -e CHURN_PREFIX_UNIVERSE=$CHURN_PREFIX_UNIVERSE"
-    [[ -n "$CHURN_ACTIVE_PREFIXES" ]]  && CHURN_ARGS+=" -e CHURN_ACTIVE_PREFIXES=$CHURN_ACTIVE_PREFIXES"
-    [[ -n "$CHURN_ROTATION_SECONDS" ]] && CHURN_ARGS+=" -e CHURN_ROTATION_SECONDS=$CHURN_ROTATION_SECONDS"
-    [[ -n "$CHURN_ROTATION_STEP" ]]    && CHURN_ARGS+=" -e CHURN_ROTATION_STEP=$CHURN_ROTATION_STEP"
-    [[ -n "$CHURN_SEED" ]]             && CHURN_ARGS+=" -e CHURN_SEED=$CHURN_SEED"
+    build_locust_env "$WARMUP_MODE"
 
     # Run warm-up benchmark
     $DOCKER_COMPOSE -f docker-compose.benchmark-real.yml -p ranvier-benchmark-real \
         --profile benchmark run --rm \
-        -e NUM_BACKENDS="$NUM_BACKENDS" \
-        -e VLLM_MODEL="$MODEL" \
-        -e RANVIER_ROUTING_MODE="$WARMUP_MODE" \
-        -e BENCHMARK_MODE="$WARMUP_MODE" \
-        -e PROMPT_DISTRIBUTION="$PROMPT_DIST" \
-        -e SHARED_PREFIX_RATIO="$PREFIX_RATIO" \
-        -e CLIENT_TOKENIZE="$CLIENT_TOKENIZE_VAL" \
-        -e MAX_OUTPUT_TOKENS="$MAX_TOKENS" \
-        -e BENCH_PACING_S="${PACING_S:-0}" \
-        -e HF_TOKEN="${HF_TOKEN:-}" \
-        -e RANVIER_BACKPRESSURE_ENABLE_PRIORITY_QUEUE="$PRIORITY_QUEUE" \
-        -e SIMULATE_AGENTS="$( [[ "$PRIORITY_QUEUE" = true ]] && echo true || echo false )" \
-        $BACKEND_ARGS \
-        $PROMPT_FILE_ARGS \
-        $PREFIX_MAX_ARGS \
-        $NUM_PREFIXES_ARGS \
-        $CHURN_ARGS \
-        $KV_EVENTS_ARGS \
+        "${LOCUST_ENV[@]}" \
+        -e BENCH_PHASE=warmup \
         locust \
         --headless \
         --users "$USERS" \
@@ -2480,8 +2500,16 @@ run_warmup() {
         --run-time "$(parse_duration "$DURATION")s" \
         --stop-timeout "$STOP_TIMEOUT" \
         2>&1 | tee "$WARMUP_DIR/warmup.log"
+    local WARMUP_RC=${PIPESTATUS[0]}
 
-    log_ok "Warm-up complete"
+    # A warm-up in which nothing worked says that the measured run would fail too.
+    local RATE FAILED_REQS INCOMPLETE_REQS ALL_REQS
+    read -r RATE FAILED_REQS INCOMPLETE_REQS ALL_REQS < <(bad_request_rate "$WARMUP_DIR/warmup.log") || true
+    if [[ -z "$RATE" || "$RATE" == "100.00" ]]; then
+        log_error "The warm-up failed (locust exit $WARMUP_RC, ${ALL_REQS:-no} requests, none succeeded); see $WARMUP_DIR/warmup.log"
+        exit 1
+    fi
+    log_ok "Warm-up complete ($ALL_REQS requests, failed $FAILED_REQS, incomplete $INCOMPLETE_REQS)"
     log_info "Pausing 10s before main benchmark..."
     sleep 10
 
@@ -2496,7 +2524,7 @@ run_warmup() {
 
 restart_ranvier_with_mode() {
     local MODE="$1"
-    log_info "Restarting Ranvier cluster with RANVIER_ROUTING_MODE=$MODE..."
+    log_info "Starting a fresh Ranvier cluster with RANVIER_ROUTING_MODE=$MODE..."
 
     # Stop and remove existing containers. Removal also discards the routing DB
     # (container-local tmpfs), so the new arm starts with an empty ART.
@@ -2513,6 +2541,11 @@ restart_ranvier_with_mode() {
     if ! out=$($DOCKER_COMPOSE -f docker-compose.benchmark-real.yml -p ranvier-benchmark-real \
                  rm -f ranvier1 ranvier2 ranvier3 2>&1); then
         log_warn "compose rm (ignored): $(echo "$out" | tail -2 | tr '\n' ' ')"
+    fi
+
+    # Ranvier is down, so the backends can drain and drop the previous arm's KV blocks.
+    if [[ "$COMPARE" = true && "$KV_RESET" = true ]]; then
+        reset_vllm_prefix_cache "$MODE"
     fi
 
     # Restart with the desired routing mode
@@ -2569,11 +2602,13 @@ restart_ranvier_with_mode() {
 # -17.7% against -26.7/-27.1% rr-first; same pattern on 2026-10-01. The 13B
 # rows showed no such effect (round-robin never concentrates a prefix, so it
 # has nothing to inherit). vLLM's OpenAI server exposes POST /reset_prefix_cache,
-# which frees every cached block; it refuses while requests are in flight, which
-# cannot happen here because Ranvier is stopped before each arm. Each backend is
-# hit the same way the health check addresses it. The result goes into the
-# compare header so a reader can tell a reset run from a carry-over run.
+# which frees every cached block, but refuses while a request still holds one, and
+# answers HTTP 200 all the same: only its log says so. So the reset waits until the
+# backends are idle (Ranvier is stopped by then), and a new "Failed to reset" line
+# counts as a refusal. A run whose cache could not be reset stops, because its second
+# arm would start warm.
 KV_RESET_LOG=""
+KV_RESET_ACKED=""   # "<acked>/<backends>" of the current arm, for the manifest
 # Sum of router_native_kv_ops_total over an arm's per-node end-of-run dumps
 # (prometheus_metrics_node*.txt; Seastar emits one series per shard, all
 # summed). Prints 0 when the counter is absent, as on an image without it.
@@ -2596,35 +2631,52 @@ native_alignment_summary() {
         END { if (seen) printf "aligned=%d misaligned=%d unsupported=%d quarantined=%d",
                                v["aligned"], v["misaligned"], v["unsupported"], v["quarantined"] }'
 }
-reset_vllm_prefix_cache() {
-    local label="$1" acked=0 total=0 i host port code
+vllm_active_requests() {  # running + waiting, over all backends
+    local i
     for ((i=0; i<NUM_BACKENDS; i++)); do
-        if [[ ${#VLLM_ENDPOINTS[@]} -gt 0 ]]; then
-            host="${VLLM_ENDPOINTS[$i]%:*}"
-            port="${VLLM_ENDPOINTS[$i]#*:}"
+        curl -sf --connect-timeout 5 --max-time 10 "http://${BACKEND_HOSTS[$i]}:${BACKEND_PORTS[$i]}/metrics" 2>/dev/null || true
+    done | awk '/^vllm:num_requests_(running|waiting)[{ ]/ { s += $NF } END { printf "%d", s }'
+}
+vllm_reset_refusals() {  # refusal lines in backend $1's log so far
+    [[ "$SKIP_VLLM" = true ]] && { echo 0; return; }
+    grep -c "Failed to reset prefix cache" "${VLLM_LOG_DIR}/vllm_gpu$1.log" 2>/dev/null || true
+}
+reset_vllm_prefix_cache() {
+    local label="$1" acked=0 i code waited=0 active refusals=()
+    active=$(vllm_active_requests)
+    while [[ "$active" -gt 0 && $waited -lt 120 ]]; do
+        [[ $waited -eq 0 ]] && log_info "Waiting for vLLM to finish or drop $active requests..."
+        sleep 2; waited=$((waited + 2))
+        active=$(vllm_active_requests)
+    done
+    [[ "$active" -gt 0 ]] && log_warn "$active requests are still active in vLLM after ${waited}s; they will be preempted"
+
+    local answered=()
+    for ((i=0; i<NUM_BACKENDS; i++)); do
+        refusals[i]=$(vllm_reset_refusals "$i")
+        code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 60 -X POST \
+                    "http://${BACKEND_HOSTS[$i]}:${BACKEND_PORTS[$i]}/reset_prefix_cache?reset_running_requests=true" 2>/dev/null) || code=000
+        answered[i]="$code"
+    done
+    sleep 1  # the engine writes its log line after the answer
+    for ((i=0; i<NUM_BACKENDS; i++)); do
+        if [[ "${answered[$i]}" == "404" ]]; then
+            log_error "vLLM backend $((i+1)): no /reset_prefix_cache (HTTP 404). vLLM serves it only when started with VLLM_SERVER_DEV_MODE=1."
+        elif [[ "${answered[$i]}" != "200" ]]; then
+            log_error "vLLM backend $((i+1)): /reset_prefix_cache returned HTTP ${answered[$i]}"
+        elif [[ "$(vllm_reset_refusals "$i")" -gt "${refusals[$i]:-0}" ]]; then
+            log_error "vLLM backend $((i+1)) refused the cache reset (\"Failed to reset prefix cache\" in ${VLLM_LOG_DIR}/vllm_gpu${i}.log)"
         else
-            host="$VLLM_HOST"
-            port=$((DEFAULT_VLLM_PORT_START + i))
-        fi
-        total=$((total + 1))
-        code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 60 \
-                    -X POST "http://${host}:${port}/reset_prefix_cache" 2>/dev/null || echo 000)
-        if [[ "$code" == "200" ]]; then
             acked=$((acked + 1))
-        else
-            if [[ "$code" == "404" ]]; then
-                log_warn "vLLM ${host}:${port}: POST /reset_prefix_cache returned HTTP 404: the endpoint exists only when vLLM runs with VLLM_SERVER_DEV_MODE=1 (bench.sh sets it for the vLLM it launches; set it yourself on --skip-vllm / --vllm-endpoints backends). Cache NOT reset on this backend."
-            else
-                log_warn "vLLM ${host}:${port}: POST /reset_prefix_cache returned HTTP $code (cache NOT reset on this backend)"
-            fi
         fi
     done
-    if [[ $acked -eq $total ]]; then
-        log_ok "vLLM prefix cache reset on $acked/$total backends before the $label arm"
-    else
-        log_warn "vLLM prefix cache reset acked by only $acked/$total backends before the $label arm; the compare header records it"
+    KV_RESET_ACKED="${acked}/${NUM_BACKENDS}"
+    KV_RESET_LOG+="${label}=${KV_RESET_ACKED} "
+    if [[ $acked -ne $NUM_BACKENDS ]]; then
+        log_error "Only $acked of $NUM_BACKENDS backends reset their prefix cache before the $label arm. Stopping: the arms would not start equal (--no-kv-reset compares them anyway)."
+        exit 1
     fi
-    KV_RESET_LOG+="${label}=${acked}/${total} "
+    log_ok "vLLM prefix cache reset on $KV_RESET_ACKED backends before the $label arm"
 }
 
 if [[ "$COMPARE" = true ]]; then
@@ -2663,9 +2715,8 @@ if [[ "$COMPARE" = true ]]; then
     arm_i=0
     for arm in "${ARMS[@]}"; do
         arm_i=$((arm_i + 1))
-        # Drop the previous arm's (or previous run's) KV blocks before this arm
-        [[ "$KV_RESET" = true ]] && reset_vllm_prefix_cache "$arm"
-        # Restart Ranvier in this arm's mode (also resets its Prometheus histograms)
+        # Restart Ranvier in this arm's mode (also resets its Prometheus histograms), and
+        # drop the previous arm's (or previous run's) KV blocks while it is down
         restart_ranvier_with_mode "$arm"
         # Warm THIS arm's freshly-restarted cluster in its own mode so both arms
         # are identically primed (was previously warmed once, before the restart).
@@ -2703,7 +2754,7 @@ if [[ "$COMPARE" = true ]]; then
             log_warn "Alignment probe: ${BASH_REMATCH[1]} backend-node pair(s) MISALIGNED at the end of the prefix arm (${NATIVE_ALIGNMENT_PREFIX}): Ranvier and those backends tokenize differently. Check --chat-template and --tokenizer (BACKLOG section 30)."
         fi
         if [[ "$NATIVE_OPS_PREFIX" == "0" ]]; then
-            log_error "--kv-events requested but router_native_kv_ops_total is 0 at the end of the prefix arm: the ZMQ stream never delivered. Check /tmp/vllm_gpu*.log for the --kv-events-config publisher and the Ranvier logs for 'KV-event subscriber'. The compare header records it; read this run as probabilistic residency."
+            log_error "--kv-events requested but router_native_kv_ops_total is 0 at the end of the prefix arm: the ZMQ stream never delivered. Check ${VLLM_LOG_DIR}/vllm_gpu*.log for the --kv-events-config publisher and the Ranvier logs for 'KV-event subscriber'. The compare header records it; read this run as probabilistic residency."
         else
             log_ok "Native KV events live: router_native_kv_ops_total ${BASELINE_MODE}=${NATIVE_OPS_BASELINE} prefix=${NATIVE_OPS_PREFIX}"
         fi
@@ -2715,6 +2766,7 @@ if [[ "$COMPARE" = true ]]; then
     {
         echo "Command: $ORIGINAL_CMD"
         echo "Git Commit: $(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+        echo "Server image: $SERVER_IMAGE_REF, id $SERVER_IMAGE_ID, created $SERVER_IMAGE_CREATED, source $SERVER_IMAGE_SOURCE, tags ${SERVER_IMAGE_TAGS:-none}"
         echo "vLLM Version: $VLLM_VERSION"
         echo "Arm order: ${ARMS[0]} -> ${ARMS[1]} (--order $ORDER); warm-up per-arm: $WARMUP"
         echo "Baseline arm routing mode: ${BASELINE_MODE} (--baseline-mode)"
@@ -2755,11 +2807,12 @@ if [[ "$COMPARE" = true ]]; then
         log_info "Compare TTFT improvements in the benchmark logs"
     fi
 else
-    # Single-arm run: warm the (already-running, prefix-mode) cluster if requested.
-    [[ "$WARMUP" = true ]] && run_warmup "prefix"
-    # The cluster was started from the host env (compose default: prefix), so the
-    # arm label, manifest and BENCHMARK_MODE must follow that, not a literal.
+    # The arm label, manifest and BENCHMARK_MODE follow the mode the servers get from the
+    # host environment (compose default: prefix), not a literal.
     SINGLE_ARM_MODE="${RANVIER_ROUTING_MODE:-prefix}"
+    [[ "$SKIP_VLLM" = true ]] && log_warn "Single-arm run on running backends: their KV cache keeps whatever earlier runs left in it."
+    restart_ranvier_with_mode "$SINGLE_ARM_MODE"
+    [[ "$WARMUP" = true ]] && run_warmup "$SINGLE_ARM_MODE"
     run_benchmark "$SINGLE_ARM_MODE" "Single arm (${SINGLE_ARM_MODE})"
 fi
 

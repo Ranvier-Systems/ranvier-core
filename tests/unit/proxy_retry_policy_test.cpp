@@ -940,6 +940,20 @@ TEST_F(StaleConnectionRetryTest, NoRetryAtExactBudgetLimit) {
     EXPECT_STREQ(decision.reason, "stale retry limit reached");
 }
 
+TEST_F(StaleConnectionRetryTest, ResendOnlyWhenThePooledConnectionWasClosed) {
+    EXPECT_TRUE(should_resend_on_fresh_connection(
+        /*reused_connection=*/true, /*attempt=*/0, /*max_retries=*/1));
+    // A new connection that breaks is the backend's failure, not a stale one
+    EXPECT_FALSE(should_resend_on_fresh_connection(
+        /*reused_connection=*/false, /*attempt=*/0, /*max_retries=*/1));
+}
+
+TEST_F(StaleConnectionRetryTest, ResendSharesTheStaleRetryBudget) {
+    EXPECT_FALSE(should_resend_on_fresh_connection(true, /*attempt=*/1, /*max_retries=*/1));
+    EXPECT_TRUE(should_resend_on_fresh_connection(true, /*attempt=*/1, /*max_retries=*/2));
+    EXPECT_FALSE(should_resend_on_fresh_connection(true, /*attempt=*/0, /*max_retries=*/0));
+}
+
 // =============================================================================
 // Client Status Tests
 // =============================================================================

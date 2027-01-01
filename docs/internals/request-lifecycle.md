@@ -230,7 +230,12 @@ connection (LIFO pop from per-backend deque):
 - **Skip expired** connections (idle > `idle_timeout`)
 - **Skip max-age** connections (created > `max_connection_age` ago)
 - **Skip half-open** connections (backend sent FIN — zombie detection)
-- If valid connection found: `touch()` timestamp and return
+- If valid connection found: `touch()` timestamp, mark it `reused` and return
+
+A connection that the backend closed while it was idle can pass these checks (vLLM closes after 5 seconds
+without a request). Sending on it then fails, or the reply is empty. In both cases
+`HttpController::resend_on_fresh_connection()` repeats the request once on a new connection
+(`max_stale_retries`, default 1), counted in `stale_connection_retries_total`.
 
 If no pooled connection, create a new TCP connection via
 `seastar::connect()`.

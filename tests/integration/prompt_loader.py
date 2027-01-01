@@ -58,7 +58,7 @@ from typing import Any, Dict, List, Optional, Tuple
 @dataclass
 class LoadedPrompt:
     """A prompt loaded from file with metadata."""
-    messages: List[dict]
+    messages: List[dict]  # the whole line, including a final assistant reply
     prefix_hash: str
     estimated_tokens: int
     source_format: str  # "sharegpt", "openai", "simple"
@@ -192,6 +192,16 @@ def parse_prompt_line(line: str) -> Tuple[Optional[List[dict]], str, Optional[st
     return None, "", "No recognized format (expected 'conversations', 'messages', or 'prompt' key)"
 
 
+def user_turns(messages: List[dict]) -> List[List[dict]]:
+    """The requests a client sends during a conversation, one per user turn.
+
+    Each request is the conversation up to and including that user message, with
+    the recorded assistant replies as history. A reply after the last user
+    message belongs to no request, so it is left out.
+    """
+    return [messages[:i + 1] for i, m in enumerate(messages) if m["role"] == "user"]
+
+
 def estimate_tokens(text: str) -> int:
     """Estimate token count from text length (~4 chars per token)."""
     return len(text) // 4
@@ -240,12 +250,25 @@ def extract_prefix_group(messages: List[dict]) -> str:
 class PromptLoader:
     """Load and manage prompts from JSONL files."""
 
-    def __init__(self, shared_prefix_ratio: float = 0.7, sampling: str = "random"):
+    def __init__(
+        self,
+        shared_prefix_ratio: float = 0.7,
+        sampling: str = "random",
+        seed: Optional[int] = None,
+        reverse_replay: bool = False,
+    ):
         """Initialize the prompt loader.
 
         Args:
-            shared_prefix_ratio: Ratio of requests that should use shared prefix grouping (0.0-1.0)
-            sampling: Sampling strategy - "random", "sequential", or "weighted"
+            shared_prefix_ratio: With "random" sampling, the share of requests that first pick
+                a prefix group and then a line in it, so that every group gets equal traffic
+            sampling: Sampling strategy - "random", "sequential", or "weighted". Each
+                request is then the last user turn of a line, independent of the others.
+                With "replay", use next_conversation() instead of get_prompt().
+            seed: Seed for the sampling and for the replay order, so that two runs send
+                the same prompts. None means a different order every time.
+            reverse_replay: Replay from the end of the order. For a warm-up, which must
+                not send the conversations that the main run starts with.
         """
         self.shared_prefix_ratio = shared_prefix_ratio
         self.sampling = sampling.lower()
@@ -254,6 +277,9 @@ class PromptLoader:
         self._prompts_by_prefix: Dict[str, List[LoadedPrompt]] = {}
         self._loaded = False
         self._prompt_index = 0
+        self._rng = random.Random(seed)
+        self._reverse_replay = reverse_replay
+        self._replay_order: List[int] = []
         self._lock = Lock()
         self._stats = LoadStats()
 
@@ -293,10 +319,17 @@ class PromptLoader:
                             self._stats.errors.append(f"Line {line_num}: {error}")
                         continue
 
+                    turns = user_turns(messages)
+                    if not turns:
+                        self._stats.total_failed += 1
+                        if len(self._stats.errors) < 10:
+                            self._stats.errors.append(f"Line {line_num}: No user message")
+                        continue
+
                     self._stats.format_counts[source_format] += 1
 
-                    # Calculate metadata
-                    full_text = " ".join(m["content"] for m in messages)
+                    # Calculate metadata for the request that is sent
+                    full_text = " ".join(m["content"] for m in turns[-1])
                     est_tokens = estimate_tokens(full_text)
                     token_counts.append(est_tokens)
 
@@ -335,8 +368,41 @@ class PromptLoader:
 
         return self._stats
 
+    def next_conversation(self) -> Optional[Tuple[str, List[Tuple[List[dict], int]]]]:
+        """Take the next conversation to replay, turn by turn.
+
+        Every conversation is handed out once, in an order that depends only on the
+        seed, before any is repeated.
+
+        Returns:
+            Tuple of (conversation id, [(messages, estimated_tokens) per user turn]),
+            or None if no prompts loaded.
+        """
+        if not self._prompts:
+            return None
+        with self._lock:
+            if not self._replay_order:
+                self._replay_order = list(range(len(self._prompts)))
+                self._rng.shuffle(self._replay_order)
+                if self._reverse_replay:
+                    self._replay_order.reverse()
+            index = self._replay_order[self._prompt_index % len(self._replay_order)]
+            self._prompt_index += 1
+        prompt = self._prompts[index]
+        return f"line-{prompt.line_number}", [
+            (turn, estimate_tokens(" ".join(m["content"] for m in turn)))
+            for turn in user_turns(prompt.messages)
+        ]
+
+    @property
+    def replay_wrapped(self) -> bool:
+        """True once conversations are being repeated."""
+        return self._prompt_index > len(self._prompts)
+
     def get_prompt(self) -> Optional[Tuple[List[dict], str, int]]:
         """Get a prompt using the configured sampling strategy.
+
+        The messages end with the last user turn, as a real request does.
 
         Returns:
             Tuple of (messages, prefix_hash, estimated_tokens) or None if no prompts loaded.
@@ -344,31 +410,35 @@ class PromptLoader:
         if not self._prompts:
             return None
 
-        # Decide whether to use shared prefix grouping
-        use_shared_prefix = random.random() < self.shared_prefix_ratio
+        # Shared prefix grouping is part of "random" only. It would break the order of
+        # "sequential" and the weights of "weighted".
+        use_shared_prefix = (
+            self.sampling not in ("sequential", "weighted")
+            and self._rng.random() < self.shared_prefix_ratio
+        )
 
         if use_shared_prefix and self._prompts_by_prefix:
             prefix_groups = list(self._prompts_by_prefix.keys())
             if prefix_groups:
-                group_key = random.choice(prefix_groups)
+                group_key = self._rng.choice(prefix_groups)
                 prompts_in_group = self._prompts_by_prefix[group_key]
                 if prompts_in_group:
-                    prompt = random.choice(prompts_in_group)
-                    return prompt.messages, prompt.prefix_hash, prompt.estimated_tokens
+                    prompt = self._rng.choice(prompts_in_group)
+                    return user_turns(prompt.messages)[-1], prompt.prefix_hash, prompt.estimated_tokens
 
         # Regular sampling based on strategy
         if self.sampling == "sequential":
             with self._lock:
                 prompt = self._prompts[self._prompt_index % len(self._prompts)]
                 self._prompt_index += 1
-            return prompt.messages, prompt.prefix_hash, prompt.estimated_tokens
+            return user_turns(prompt.messages)[-1], prompt.prefix_hash, prompt.estimated_tokens
 
         elif self.sampling == "weighted":
             total_tokens = sum(p.estimated_tokens for p in self._prompts)
             if total_tokens == 0:
-                prompt = random.choice(self._prompts)
+                prompt = self._rng.choice(self._prompts)
             else:
-                r = random.uniform(0, total_tokens)
+                r = self._rng.uniform(0, total_tokens)
                 cumulative = 0
                 prompt = self._prompts[-1]
                 for p in self._prompts:
@@ -376,11 +446,11 @@ class PromptLoader:
                     if r <= cumulative:
                         prompt = p
                         break
-            return prompt.messages, prompt.prefix_hash, prompt.estimated_tokens
+            return user_turns(prompt.messages)[-1], prompt.prefix_hash, prompt.estimated_tokens
 
         else:  # random (default)
-            prompt = random.choice(self._prompts)
-            return prompt.messages, prompt.prefix_hash, prompt.estimated_tokens
+            prompt = self._rng.choice(self._prompts)
+            return user_turns(prompt.messages)[-1], prompt.prefix_hash, prompt.estimated_tokens
 
     def get_stats(self) -> LoadStats:
         """Get loading statistics."""

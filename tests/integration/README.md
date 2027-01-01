@@ -274,6 +274,9 @@ tests/integration/
 ├── locustfile.py                # Locust load testing scenarios
 ├── Dockerfile.locust            # Dockerfile for Locust service
 ├── results_parser.py            # Unified parser for benchmark results and comparison
+├── test_results_*.py            # Its unit tests (python3 -m pytest, no cluster needed)
+├── prompt_loader.py             # Prompt files for the real-GPU benchmark
+├── test_prompt_loader.py        # Its unit tests
 └── configs/
     ├── node1.yaml               # Node 1 configuration
     ├── node2.yaml               # Node 2 configuration

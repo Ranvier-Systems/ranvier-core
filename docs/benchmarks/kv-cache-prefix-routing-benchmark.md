@@ -423,8 +423,9 @@ For workloads with conversation continuations or branching, test multi-depth rou
 ./scripts/bench.sh --multi-depth --compare --duration 10m --users 10
 
 # Best with conversation-style prompts that share history
-./scripts/bench.sh --multi-depth --duration 10m \
-  --prompt-file tests/integration/data/lmsys/lmsys_10k_shared_prefix.jsonl
+./scripts/bench.sh --multi-depth --compare --duration 10m \
+  --prompt-file tests/integration/data/lmsys/lmsys_10k_shared_prefix.jsonl \
+  --prompt-sampling replay
 ```
 
 Multi-depth routing is most beneficial when:

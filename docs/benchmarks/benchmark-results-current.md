@@ -9,6 +9,9 @@ routing config). When a default changes, prior entries move to
 > Streamed tokens were held back until about 8 KB had built up (roughly 30 tokens). Both arms had the
 > same delay, but the absolute times are too high and the percentages will change when re-measured.
 > BACKLOG §31.
+>
+> **They also count failed requests as very fast answers.** See
+> [the correction](#correction-of-december-2026-failed-requests) before you quote a figure.
 
 ## Current defaults (the workload these numbers must be measured under)
 
@@ -35,6 +38,59 @@ routing config). When a default changes, prior entries move to
 > contradiction — an early section declared "10ms confirmed as the correct default," a later
 > section changed it to 20ms, and the 20ms change shipped. Both dated sections are preserved
 > in the history archive; **20ms is current.**
+
+## Correction of December 2026: failed requests
+
+An audit of the benchmark scripts found that part of the requests in **every October 2026 campaign**
+failed, and that the client counted them as successes with a time to first token of 2–6 ms. Ranvier's
+own counters show it (`http_requests_failed` against `http_requests_total` in the archived Prometheus
+dumps): **20–25% of the requests on the 50-prefix set and 4–6% on the fitted set**, about the same in
+both arms of each run.
+
+**Cause.** vLLM closes a connection after 5 idle seconds, and Ranvier kept it in its pool for up to 60.
+Ranvier repeated a small request that met such a connection, but one of more than about 16 KB (roughly
+4,000 tokens) already failed while it was being sent, and that was not repeated. Before 2.4.0 the client got status
+200 with an error event, which the benchmark client did not recognise. From 2.4.0 on it got status 502. The
+fix is in the first release after 2.6.0.
+
+**Effect.** The estimates below leave the failed requests out. They come from the archived raw runs: the
+failed requests are the fastest ones, so the median of the rest is a higher percentile in Locust's table.
+Each figure is the median change over the repeats, prefix routing against the baseline.
+
+| Row | Failed | P50, published | P50, corrected | P99, published | P99, corrected |
+|---|---|---|---|---|---|
+| 8B 20u, 50 prefixes, vs round-robin | 22–23% | −1% | −2% | −27% | −27% |
+| 13B 30u, 50 prefixes, vs round-robin | 21–24% | −20% | **−12%** | −14% | −11% |
+| 13B 20u, 50 prefixes, vs round-robin | 21–22% | −23% | **−13%** | −21% | **−13%** |
+| 13B 10u, 50 prefixes, vs round-robin | 20–23% | −7% | **−22%** | −39% | −33% |
+| 13B 10u, fitted, vs round-robin | 4–6% | −29% | −29% | −29% | −31% |
+| 13B 20u, fitted, vs round-robin | 4–5% | −28% | −27% | −57% | −56% |
+| 13B 30u, fitted, vs round-robin | 5–6% | −29% | −30% | −42% | −42% |
+| 13B 20u, fitted, vs least-loaded | 4–5% | −27% | −27% | −15% | −20% |
+| 13B 30u, fitted, vs least-loaded | 4–5% | −28% | −31% | +7% | +7% |
+| 13B 20u, 50 prefixes, vs least-loaded | 20–21% | −15% | −9% | +23% | +23% |
+
+- **No comparison changes direction**, and every repeat against round-robin still improves P99.
+- **Absolute times on the 50-prefix rows are too low.** The 13B 30-user P50 was published as
+  1,086 → 861 ms; without the failed requests it is about 1,320 → 1,170 ms.
+- **A new run will not match either column.** The failed requests never reached a GPU, so the backends
+  had less work than the user count suggests.
+- The KV-event campaigns of October 13–18 had the same shares of failed requests (20–23% and 4–5%). Their
+  raw runs are not archived, so their figures are not corrected here.
+- Throughput on this page counts the failed requests too.
+
+**Two more readings were wrong:**
+
+- **The "timeouts" on the 13B 50-prefix rows were not timeouts.** Three of the 50 prefixes come to
+  8,378 tokens with CodeLlama's tokenizer, more than the 8,192 of `--max-model-len`, so vLLM refused them
+  with status 400. The number of such requests equals the published number of incomplete ones in all 20
+  archived runs. They say nothing about load or eviction. The client now makes the prefixes fit.
+- **vLLM's KV hit rate on the 13B rows counts waiting requests again** each time it tries to schedule them,
+  4 to 6 lookups per prompt token. It shows the direction, but it is not the share of prompt tokens that
+  were cached. The 8B rates are sound. The client now also reports that share.
+
+The scripts now stop a run when more than 1% of its requests fail, and `results_parser.py` calls no such
+comparison reliable. Full list: `.dev-context/benchmark-accuracy-audit-2026-12-31.md`.
 
 ## Headline (2026-10-05): the 13B rows were the divert policy, not the affinity
 
@@ -88,7 +144,9 @@ while *miss* P50 was flat to +11% (an ART hit whose KV was already evicted lands
 backend). The 22 ms routing-decision P99 on every prefix arm is the boundary-detect tokenization
 tail, unchanged since 2026-10-01 and about 3% of the 8B prefix arm's P99.
 
-**Two caveats that belong next to the numbers.**
+**Two caveats that belong next to the numbers.** *Corrected 2026-12-31: the first one is wrong. The
+incomplete requests were prompts too long for the model, not timeouts; see
+[the correction](#correction-of-december-2026-failed-requests).*
 
 - *The 30-user row is still the eviction regime.* Both arms time out on more than 1% of requests,
   so the true P99 of either arm is the client timeout; the printed P99 is the 99th percentile of
@@ -111,7 +169,9 @@ tail, unchanged since 2026-10-01 and about 3% of the 8B prefix arm's P99.
 over 5,000 ms fails the arm), not an incomplete-rate check: the 30u row fails both arms, the 10u row
 passes both, and the 20u row reads FAILED → PASSED because the prefix arm pulled a 5.1 s tail under
 5 s. `Xlarge Hit P50` printed `N/A` for the round-robin arm in five compares with 82–659 samples;
-the value is `None` in that arm's per-bucket stats and the cause is not yet traced. The runner
+the value is `None` in that arm's per-bucket stats and the cause is not yet traced. *Corrected
+2026-12-31: the values were 3–6 ms, from failed requests, and the parser hid everything under 100 ms.*
+The runner
 summary's per-arm "improv" column is the locust hit-vs-miss improvement, not the A/B result.
 
 Archive: `docs/benchmarks/results/2026-10-06-rebaseline-2.2.0/` (compare files, runner summary,
@@ -142,7 +202,8 @@ saved prefill becomes served requests rather than idle time. The 20u row reprodu
 combo leg (−60.4 / −57.5 / −55.2 on the Arizona instance) on a different box within one point of
 median: six repeats across two instances and both arm orders, all between −55 and −62%.
 
-**The 30-user row closes the timeout question.** On the 50-prefix set at 30 users the prefix arm
+**The 30-user row closes the timeout question.** *Corrected 2026-12-31: there were no timeouts to
+explain; see [the correction](#correction-of-december-2026-failed-requests).* On the 50-prefix set at 30 users the prefix arm
 left 0.1–0.4 points more requests incomplete than round-robin in every repeat. On the fitted set,
 same load, same 30-minute arms, both arms completed every one of ~25,000 requests per repeat, in
 both arm orders. The excess was the eviction regime (a hot backend running a deeper queue while it
@@ -1171,7 +1232,9 @@ nothing to do.
    arm), and the same parser on the same `benchmark.log` prints it on another machine (Python
    3.11+). It was printed as N/A by the compare run on the instance (Python 3.10) at the end of the
    arm; the archived compare files carry that cell as printed, the headline rows are unaffected,
-   and the cause is not chased further. Not yet verified on GPUs: the reset's effect on the 8B row
+   and the cause is not chased further. *Corrected 2026-12-31: the instance and the Python version had
+   nothing to do with it. Six other round-robin arms had a P50 of 3–6 ms in that bucket, from failed
+   requests, and the parser printed N/A for anything under 100 ms.* Not yet verified on GPUs: the reset's effect on the 8B row
    (expected: prefix-first and rr-first repeats converge; 13B rows unchanged).
 4. ~~`bench-runner.sh --suite baseline`: prefix vs least-loaded.~~ Done 2026-10-08 ("Baseline suite",
    above). Pre-registered rule: cleared at 20u (−14.6% P99, 3/3), not at 30u (mixed). Load

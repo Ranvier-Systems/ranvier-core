@@ -101,6 +101,14 @@ Figures from the superseded February and July 2026 campaigns (such as "58–98% 
 > 30 tokens). Both arms of each comparison ran through Ranvier and had the same delay, but the absolute
 > times are too high and the percentages will change when re-measured. That has not been done yet. KV
 > hit rates come from vLLM's own counters and are not affected.
+>
+> **Some requests also failed, and the benchmark counted them as very fast answers** (found in December
+> 2026): 20–25% on the 50-prefix set and 4–6% on the fitted set, about the same in both arms. The cause
+> was a Ranvier bug with connections that vLLM had closed. Without those requests every comparison below
+> keeps its direction. The fitted rows change by a few points at most; the 50-prefix 13B rows change
+> more, for example P50 at 30 users from about −20% to −12%.
+> [Table and cause](docs/benchmarks/benchmark-results-current.md#correction-of-december-2026-failed-requests).
+> What this section calls timeouts were prompts longer than the model's context, which vLLM refused.
 
 Four campaigns have been run on 8×A100 hardware. **The October 2026 results are the citable ones:** the current-defaults table for the routing defaults shipped since 2.2.0 (measured on the 2.2.0 image), the October 1 re-baseline for the previous defaults it replaced. The July 2026 campaign was measured before a tooling audit found that its arms were not isolated (routing state carried across arms, different prefixes per arm) and its labels were wrong (event counts as req/s, route consistency as "cache hit"); only its 8B row reproduced on fixed tooling, and its 13B rows (including a +29% P99 regression at 10 users) did not. The February 2026 numbers came from a 5-prefix synthetic workload that the project's own methodology review found manufactures much of the headline win. Neither earlier campaign should be quoted as expected results.
 
@@ -122,7 +130,7 @@ Under the previous defaults (next section) CodeLlama-13B regressed at 20 users i
 | CodeLlama-13B, 30 users, 30 min | 10–11% → 46–50% | **−42.0%** median (−43.1, −42.0, −34.1) | −29% | **+14–15%** | 3, both arm orders |
 | CodeLlama-13B, 20 users, hash placement (isolation) | 10–14% → 49–55% | −51.8% median (−48.4, −51.8, −53.5) | −28% | | 3 |
 
-Zero incomplete requests in every fitted-set arm, so those P99 figures carry no timeout qualification. P50 is −29% at every load (the prefill a cache hit saves); P99 grows with the queue the divert policy removes, and throughput grows with saturation.
+No prompt of the fitted set was too long for the model, so those P99 figures leave out only the failed requests described above. P50 is −29% at every load (the prefill a cache hit saves); P99 grows with the queue the divert policy removes, and throughput grows with saturation.
 
 Twelve of twelve repeats of the standard matrix improved P99; the two rows that regressed under the previous defaults (13B at 20 and 10 users) improved by 21% and 39%. The 30-user row is the one place the prefix arm leaves slightly more requests incomplete (0.1–0.4 points), so its P50 and throughput are the robust figures and its P99 is qualified.
 

@@ -124,7 +124,7 @@ sequenceDiagram
 
 ## Token Forwarding Flow
 
-This diagram shows how the router injects pre-computed `prompt_token_ids` into requests, reducing backend CPU load by eliminating redundant tokenization.
+This diagram shows how the router injects pre-computed `prompt_token_ids` into requests. A backend that reads the field can then skip its own tokenization. vLLM's OpenAI endpoints (checked: 0.15.1) ignore it.
 
 ```mermaid
 sequenceDiagram
@@ -159,7 +159,7 @@ sequenceDiagram
 
     HTTP->>GPU: proxy request with prompt_token_ids
 
-    Note over GPU: Backend skips tokenization<br/>(vLLM/SGLang optimization)
+    Note over GPU: Skips tokenization only if<br/>the backend reads the field
 
     GPU-->>HTTP: response (streaming)
     HTTP-->>Client: response
@@ -167,7 +167,7 @@ sequenceDiagram
 
 ### Token Forwarding Benefits
 
-1. **Reduced Backend CPU**: Backends like vLLM skip internal tokenization when `prompt_token_ids` is present, reducing CPU overhead by 10-15%.
+1. **Reduced Backend CPU**: A backend that reads `prompt_token_ids` can skip its own tokenization. vLLM 0.15.1 does not: `/v1/completions` and `/v1/chat/completions` ignore the field and tokenize the text again.
 2. **Guaranteed Routing Consistency**: Same tokens used for cache lookup are sent to the backend, ensuring KV-cache hits align with routing decisions.
 3. **Pre-tokenized Client Support**: High-throughput clients can send pre-computed tokens (with `accept_client_tokens=true`) to skip router tokenization entirely.
 

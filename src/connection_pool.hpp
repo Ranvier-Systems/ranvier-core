@@ -51,6 +51,7 @@ struct BasicConnectionBundle {
     seastar::socket_address addr;
     bool is_valid = true;    // false: do not reuse. It must still be closed.
     bool is_closed = false;  // close() has been called
+    bool reused = false;     // came from the pool, so the peer may have closed it while it was idle
     typename Clock::time_point created_at;
     typename Clock::time_point last_used;
 
@@ -254,6 +255,7 @@ public:
                 log_pool.debug("[{}] Reusing pooled connection to {}", request_id, addr);
             }
             _connections_reused++;
+            bundle.reused = true;
             bundle.touch();
             debug_validate_idle_count();
             return seastar::make_ready_future<Bundle>(std::move(bundle));

@@ -960,9 +960,18 @@ future<bool> HttpController::send_backend_request(ProxyContext* ctx, ConnectionB
     } catch (...) {
         auto err_type = classify_connection_error(std::current_exception());
         if (err_type != ConnectionErrorType::NONE) {
+            bundle->is_valid = false;
+            if (should_resend_on_fresh_connection(
+                    bundle->reused, ctx->stale_retry_attempt, _config.max_stale_retries)) {
+                log_proxy.warn("[{}] Backend {} had closed the pooled connection: {} "
+                               "- sending again on a new one",
+                               ctx->request_id, ctx->current_backend,
+                               connection_error_to_string(err_type));
+                ctx->send_hit_stale_connection = true;
+                co_return false;
+            }
             log_proxy.warn("[{}] Backend write failed: {} - closing connection",
                            ctx->request_id, connection_error_to_string(err_type));
-            bundle->is_valid = false;
             _circuit_breaker.record_failure(ctx->current_backend);
             metrics().record_connection_error();
             ctx->connection_error = true;
@@ -971,6 +980,57 @@ future<bool> HttpController::send_backend_request(ProxyContext* ctx, ConnectionB
         // Non-connection error - rethrow
         throw;
     }
+}
+
+// Send the request again after a pooled connection turned out to be closed.
+// The client has not been sent anything yet.
+future<bool> HttpController::resend_on_fresh_connection(ProxyContext* ctx, ConnectionBundle* bundle) {
+    ctx->stale_retry_attempt++;
+    metrics().record_stale_connection_retry();
+
+    // Closing an idle connection is normal and says nothing about the backend's health.
+    if (!bundle->reused) {
+        _circuit_breaker.record_failure(ctx->current_backend);
+    }
+
+    // Close the stale connection (do not return to pool)
+    bundle->is_valid = false;
+    try {
+        co_await bundle->close();
+    } catch (...) {
+        log_proxy.trace("[{}] Error closing stale backend connection", ctx->request_id);
+    }
+
+    // Get a fresh connection (bypass pool cache)
+    auto retry_connect_deadline = lowres_clock::now() + ctx->connect_timeout;
+    try {
+        auto retry_future = with_timeout(retry_connect_deadline,
+            _pool.get_fresh(ctx->current_addr, ctx->request_id));
+        *bundle = co_await std::move(retry_future);
+    } catch (...) {
+        log_proxy.warn("[{}] Fresh connection failed for stale retry: {}",
+                       ctx->request_id, std::current_exception());
+        _circuit_breaker.record_failure(ctx->current_backend);
+        ctx->connection_failed = true;
+        co_return false;
+    }
+
+    // Forget the first attempt
+    ctx->response_latency_recorded = false;
+    ctx->chunks_received = 0;
+    ctx->backend_status_code = 0;  // re-parsed from the retry response
+    ctx->backend_content_type.clear();
+    ctx->response_error.clear();
+    ctx->response_parser.reset();
+    ctx->connect_start = std::chrono::steady_clock::now();
+
+    if (!co_await send_backend_request(ctx, bundle)) {
+        if (!ctx->timed_out) {
+            ctx->connection_error = true;
+        }
+        co_return false;
+    }
+    co_return true;
 }
 
 // Read the backend's response and pass its body to the client.
@@ -1232,50 +1292,12 @@ future<> HttpController::await_backend_response(ProxyContext* ctx, ConnectionBun
         ctx->stale_retry_attempt, _config.max_stale_retries);
 
     if (decision.should_retry && !ctx->response_done) {
-        ctx->stale_retry_attempt++;
-        metrics().record_stale_connection_retry();
-
         log_proxy.warn("[{}] Empty backend response detected (0 bytes, {} chunks) "
                        "- retrying on fresh connection (attempt {}/{})",
                        ctx->request_id, ctx->chunks_received,
-                       ctx->stale_retry_attempt, _config.max_stale_retries);
+                       ctx->stale_retry_attempt + 1, _config.max_stale_retries);
 
-        // Close the stale connection (do not return to pool)
-        bundle->is_valid = false;
-        try {
-            co_await bundle->close();
-        } catch (...) {
-            log_proxy.trace("[{}] Error closing stale backend connection", ctx->request_id);
-        }
-
-        _circuit_breaker.record_failure(ctx->current_backend);
-
-        // Get a fresh connection (bypass pool cache)
-        auto retry_connect_deadline = lowres_clock::now() + ctx->connect_timeout;
-        try {
-            auto retry_future = with_timeout(retry_connect_deadline,
-                _pool.get_fresh(ctx->current_addr, ctx->request_id));
-            *bundle = co_await std::move(retry_future);
-        } catch (...) {
-            log_proxy.warn("[{}] Fresh connection failed for stale retry: {}",
-                           ctx->request_id, std::current_exception());
-            ctx->connection_failed = true;
-            co_return;
-        }
-
-        // Forget the first attempt
-        ctx->response_latency_recorded = false;
-        ctx->chunks_received = 0;
-        ctx->backend_status_code = 0;  // re-parsed from the retry response
-        ctx->backend_content_type.clear();
-        ctx->response_error.clear();
-        ctx->response_parser.reset();
-        ctx->connect_start = std::chrono::steady_clock::now();
-
-        if (!co_await send_backend_request(ctx, bundle)) {
-            if (!ctx->timed_out) {
-                ctx->connection_error = true;
-            }
+        if (!co_await resend_on_fresh_connection(ctx, bundle)) {
             co_return;
         }
         co_await stream_backend_response(ctx, bundle, nullptr);
@@ -2654,7 +2676,11 @@ future<std::unique_ptr<seastar::http::reply>> HttpController::handle_proxy(
     std::exception_ptr unexpected;
     try {
         // Phase 2: Send HTTP request to backend
-        if (!co_await send_backend_request(ctx.get(), bundle.get())) {
+        bool sent = co_await send_backend_request(ctx.get(), bundle.get());
+        if (!sent && ctx->send_hit_stale_connection) {
+            sent = co_await resend_on_fresh_connection(ctx.get(), bundle.get());
+        }
+        if (!sent) {
             if (ctx->timed_out) {
                 record_proxy_outcome(ctx.get());
             } else {

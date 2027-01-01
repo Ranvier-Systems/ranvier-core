@@ -175,7 +175,8 @@ def parse_locust_output(log_file: str) -> Dict:
     if json_match:
         try:
             stats = json.loads(json_match.group(1))
-            results["cache_hit_rate_pct"] = stats.get("cache_hit_rate_pct")
+            # called cache_hit_rate_pct before 2026-09-30; it is route consistency
+            results["cache_hit_rate_pct"] = stats.get("route_consistency_pct", stats.get("cache_hit_rate_pct"))
             results["ttft_cache_hit_p50_ms"] = stats.get("ttft_cache_hit_p50_ms")
             results["ttft_cache_miss_p50_ms"] = stats.get("ttft_cache_miss_p50_ms")
             results["ttft_improvement_pct"] = stats.get("ttft_improvement_pct")

@@ -2507,6 +2507,9 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       ran through Ranvier, so the comparisons had the same handicap, but the absolute values are too
       high and the percentages will change. Needs the GPU rig. Include long replies, to measure what a
       send per token costs. The README and `benchmark-results-current.md` carry a note until then.
+      The failed requests found on 2026-12-31 (below) are a second reason. Order: one short run to check
+      the setup, then `--suite rebaseline`, then `--suite baseline`:
+      `./scripts/bench-runner.sh --suite rebaseline --image ghcr.io/ranvier-systems/ranvier:<version>`.
 - [ ] **[LOW] Offer the flush fix to Seastar.** One line in `http_chunked_data_sink_impl`:
       `future<> flush() override { return _out.flush(); }`. Then drop `src/http_chunked_flush.cpp` at
       the next Seastar bump.
@@ -2589,7 +2592,33 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       backend before the fix and 510 after, all 510 following a turn under 16 tokens in total. The
       busiest backend had 13.7% of the requests, against 21.4% for the old rule with `hash`.
       Run it together with the TTFT re-measurement above:
-      `./scripts/bench.sh --compare --prompt-file tests/integration/data/lmsys/lmsys_10k_shared_prefix.jsonl`.
+      `./scripts/bench.sh --compare --warmup --duration 10m --users 20 --prompt-file tests/integration/data/lmsys/lmsys_10k_shared_prefix.jsonl --prompt-sampling replay`.
+      **Corrected 2026-12-31:** the command here had no `--prompt-sampling replay`. Without it the client
+      sends only the last turn of a random line and never the turns before it, so nothing but the short
+      system prompt can be reused, and no router could have shown a benefit. That is also what the
+      February run did. **Expect a small effect:** two thirds of the conversations have one turn; as
+      turns they make 19,217 requests, 48% of them follow-ups, with a median reusable history of about
+      400 tokens (P90 1,400).
+- [x] **[HIGH] Large requests failed on connections that the backend had closed.** Found 2026-12-31 by the
+      benchmark audit, in the archived October runs. vLLM closes a connection after 5 idle seconds; the
+      pool keeps it for up to 60. The stale-connection retry covered an empty reply only. A request of
+      more than about 16 KB already fails in the send (EPIPE or ECONNRESET), which counted as a backend
+      failure: status 502, and a mark against the circuit breaker. In the October runs that hit 20–25% of
+      the requests on the 50-prefix set and 4–6% on the fitted set, at gaps of a few seconds between
+      requests per connection. **Fix:** `send_backend_request()` recognises the case for a connection that
+      came from the pool, and `resend_on_fresh_connection()`, split out of the existing retry, repeats the
+      request within the same `max_stale_retries` budget. A closed idle connection no longer counts
+      against the circuit breaker. Unit tests in `proxy_retry_policy_test`; `test_05aa` in
+      `test_negative_paths.py` sends 100 KB requests to a backend that closes idle connections.
+- [x] **[HIGH] Audit the benchmark scripts before the next GPU campaign.** Done 2026-12-31:
+      `.dev-context/benchmark-accuracy-audit-2026-12-31.md`. Published October figures: correction section
+      in `docs/benchmarks/benchmark-results-current.md`.
+- [ ] **[LOW] Token forwarding does nothing with vLLM 0.15.1.** `routing.enable_token_forwarding` (off by
+      default) adds `prompt_token_ids` to the request, and vLLM's `/v1/completions` and
+      `/v1/chat/completions` ignore the field. `/v1/completions` does accept token ids as `prompt`.
+      Decide: send them that way, or remove the option.
+- [ ] **[LOW] Run the benchmark tooling's unit tests in CI.** `test_results_*.py`, `test_prom_scrape.py` and
+      `test_prompt_loader.py` need no cluster and take under a second, but only `bench-preflight.sh` runs them.
 
 ---
 

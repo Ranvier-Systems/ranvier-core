@@ -117,7 +117,7 @@ services:
   # ============================================================================
 
   ranvier1:
-    image: ranvier:latest
+    image: ${RANVIER_IMAGE:-ranvier:latest}
     build:
       context: .
       dockerfile: Dockerfile.production
@@ -244,7 +244,7 @@ services:
       start_period: 10s
 
   ranvier2:
-    image: ranvier:latest
+    image: ${RANVIER_IMAGE:-ranvier:latest}
     build:
       context: .
       dockerfile: Dockerfile.production
@@ -355,7 +355,7 @@ services:
       start_period: 10s
 
   ranvier3:
-    image: ranvier:latest
+    image: ${RANVIER_IMAGE:-ranvier:latest}
     build:
       context: .
       dockerfile: Dockerfile.production

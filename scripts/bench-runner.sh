@@ -57,6 +57,8 @@ CUSTOM_FILE=""
 STOP_ON_FAILURE=false
 STARTUP_RETRY_SECS=180   # --startup-retry N: re-run once a run that fails within N s (0 = off)
 BUILD_IMAGE=false
+IMAGE=""                 # --image REF: forward to every bench.sh run
+MAX_BAD_RATE=""          # --max-bad-rate PCT: forward to every bench.sh run
 ALLOW_STALE_IMAGE=false  # --allow-stale-image: forward to every bench.sh run (image older than this checkout's src/)
 SKIP_RUNS_RAW=""   # comma-separated list from --skip
 REPEAT=1           # --repeat N: run each config N times, then aggregate (median/IQR)
@@ -100,6 +102,12 @@ parse_duration() {
     esac
 }
 
+# Splits a run's argument string into ARGS the way a shell would read it: quotes group
+# words, and nothing is expanded or executed.
+split_args() {
+    mapfile -t ARGS < <(printf '%s\n' "$1" | xargs -n1 printf '%s\n')
+}
+
 # Estimate total benchmark seconds for a set of bench.sh args.
 # Accounts for --duration, --compare (2x), --warmup (+70s), and vLLM startup (~300s).
 estimate_run_seconds() {
@@ -109,7 +117,8 @@ estimate_run_seconds() {
     local has_warmup=false
 
     # Parse relevant flags from the arg string
-    set -- $args
+    split_args "$args"
+    set -- "${ARGS[@]}"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --duration)  duration="$2"; shift 2 ;;
@@ -144,86 +153,31 @@ should_skip() {
         return 0
     fi
     # --skip: skip specific run numbers
-    if [[ -n "$SKIP_RUNS_RAW" ]]; then
-        local IFS=','
-        for skip_n in $SKIP_RUNS_RAW; do
-            if [[ "$skip_n" -eq "$run_num" ]] 2>/dev/null; then
-                return 0
-            fi
-        done
-    fi
+    [[ " ${SKIP_RUNS[*]:-} " == *" $run_num "* ]] && return 0
     return 1
 }
 
-# Extract and display key metrics from a benchmark.log file.
-# Greps for the BENCHMARK_STATS_JSON line emitted by locustfile_real.py.
+# One line of key figures from a benchmark.log, read from its BENCHMARK_STATS_JSON block
+# (per-bucket stats repeat the same keys, so grep would find several).
 extract_metrics() {
-    local log_file="$1"
-    local label="${2:-}"
-
-    if [[ ! -f "$log_file" ]]; then
-        return
-    fi
-
-    local json_line
-    json_line=$(grep "BENCHMARK_STATS_JSON:" "$log_file" 2>/dev/null | tail -1 | sed 's/.*BENCHMARK_STATS_JSON://') || true
-    if [[ -z "$json_line" ]]; then
-        # Fall back to grepping individual fields
-        local hit_rate cache_hits ttft_improv
-        hit_rate=$(grep "Cache Hit Rate:" "$log_file" 2>/dev/null | tail -1 | grep -oP '[0-9.]+(?=%)' || echo "")
-        cache_hits=$(grep "Cache Hits:" "$log_file" 2>/dev/null | tail -1 | grep -oP '\d+' || echo "")
-        ttft_improv=$(grep "TTFT Improvement:" "$log_file" 2>/dev/null | tail -1 | grep -oP '\-?[0-9.]+(?=%)' || echo "")
-        if [[ -n "$hit_rate" || -n "$ttft_improv" ]]; then
-            echo -ne "    ${label:+${BOLD}${label}:${NC} }"
-            [[ -n "$hit_rate" ]] && echo -ne "Route consistency: ${hit_rate}%"
-            [[ -n "$hit_rate" && -n "$cache_hits" ]] && echo -ne " (${cache_hits} hits)"
-            [[ -n "$ttft_improv" ]] && echo -ne " | TTFT Improv: ${ttft_improv}%"
-            echo ""
-        fi
-        return
-    fi
-
-    # Parse JSON with lightweight field extraction (no jq dependency)
-    local hit_rate cache_hits ttft_improv total_reqs failed_reqs tokens_sec
-    # route_consistency_pct since 2026-09-30; cache_hit_rate_pct in older logs.
-    hit_rate=$(echo "$json_line" | grep -oP '"(route_consistency_pct|cache_hit_rate_pct)":\s*[0-9.]+' | head -1 | grep -oP '[0-9.]+$' || echo "")
-    cache_hits=$(echo "$json_line" | grep -oP '"cache_hits":\s*[0-9]+' | grep -oP '[0-9]+$' || echo "")
-    ttft_improv=$(echo "$json_line" | grep -oP '"ttft_improvement_pct":\s*-?[0-9.]+' | grep -oP '\-?[0-9.]+$' || echo "")
-    total_reqs=$(echo "$json_line" | grep -oP '"total_requests":\s*[0-9]+' | grep -oP '[0-9]+$' || echo "")
-    failed_reqs=$(echo "$json_line" | grep -oP '"failed_requests":\s*[0-9]+' | grep -oP '[0-9]+$' || echo "")
-    tokens_sec=$(echo "$json_line" | grep -oP '"tokens_per_second":\s*[0-9.]+' | grep -oP '[0-9.]+$' || echo "")
-
-    echo -ne "    ${label:+${BOLD}${label}:${NC} }"
-    [[ -n "$hit_rate" ]] && echo -ne "Route consistency: ${hit_rate}%"
-    [[ -n "$cache_hits" ]] && echo -ne " (${cache_hits} hits)"
-    [[ -n "$ttft_improv" ]] && echo -ne " | TTFT Improv: ${ttft_improv}%"
-    [[ -n "$tokens_sec" ]] && echo -ne " | Tok/s: ${tokens_sec}"
-    [[ -n "$total_reqs" ]] && echo -ne " | Reqs: ${total_reqs}"
-    if [[ -n "$failed_reqs" && "$failed_reqs" != "0" ]]; then
-        echo -ne " | ${RED}Errors: ${failed_reqs}${NC}"
-    fi
-    echo ""
-}
-
-# Extract per-bucket TTFT improvements from a benchmark.log (xlarge is the headline metric)
-extract_bucket_improvement() {
-    local log_file="$1"
-    local label="${2:-}"
-
-    if [[ ! -f "$log_file" ]]; then
-        return
-    fi
-
-    # Look for xlarge bucket line in the per-bucket table
-    local xlarge_line
-    xlarge_line=$(grep -P "^\s*xlarge\s+" "$log_file" 2>/dev/null | tail -1 || echo "")
-    if [[ -n "$xlarge_line" ]]; then
-        local xlarge_improv
-        xlarge_improv=$(echo "$xlarge_line" | grep -oP '\-?[0-9.]+(?=%)' | tail -1 || echo "")
-        if [[ -n "$xlarge_improv" ]]; then
-            echo -e "    ${label:+${BOLD}${label}:${NC} }XLarge TTFT Improvement: ${xlarge_improv}%"
-        fi
-    fi
+    python3 - "$1" 2>/dev/null <<'PY' || true
+import json, sys
+stats = None
+with open(sys.argv[1], errors="replace") as log:
+    for line in log:
+        if "BENCHMARK_STATS_JSON:" in line:
+            stats = json.loads(line.split("BENCHMARK_STATS_JSON:", 1)[1])
+if stats:
+    def show(label, key, form):
+        value = stats.get(key)
+        return [f"{label} {form.format(value)}"] if value is not None else []
+    bad = stats.get("failed_requests", 0) + stats.get("incomplete_requests", 0)
+    print(", ".join(
+        show("TTFT P50", "ttft_p50_ms", "{:.0f} ms") + show("P99", "ttft_p99_ms", "{:.0f} ms")
+        + show("KV hit", "kv_prefix_cache_hit_rate_pct", "{:.0f}%")
+        + show("same backend", "route_consistency_pct", "{:.0f}%")
+        + [f"{stats.get('total_requests', 0)} requests, {bad} failed or incomplete"]))
+PY
 }
 
 # -----------------------------------------------------------------------------
@@ -246,7 +200,9 @@ OPTIONS:
     --file FILE         Path to custom run file (one bench.sh arg set per line)
     --dry-run           Preview runs without executing
     --resume N          Resume from run number N (1-indexed, skips runs before N)
-    --skip LIST         Skip specific runs by number (comma-separated, e.g., --skip 9,10)
+                        Finished runs are remembered in <output-dir>/runner_state.tsv,
+                        so the aggregates still include their results.
+    --skip LIST         Skip specific runs by number (e.g., --skip 9,10 or --skip 4-9)
     --pause SECONDS     Pause between runs for GPU cooldown (default: 60)
     --stop-on-failure   Stop the suite if any run fails (default: continue)
     --startup-retry N   Re-run a failed run once, immediately, when it failed within
@@ -260,6 +216,9 @@ OPTIONS:
                         for a C++ change on a branch: bench.sh otherwise reuses
                         whatever ranvier:latest exists (and refuses if it predates
                         the newest src/ commit).
+    --image REF         Forward bench.sh's --image to every run: benchmark this Ranvier
+                        image, for example ghcr.io/ranvier-systems/ranvier:2.6.0
+    --max-bad-rate PCT  Forward bench.sh's --max-bad-rate to every run (default there: 1)
     --allow-stale-image Forward bench.sh's --allow-stale-image to every run: benchmark
                         the existing ranvier:latest although this checkout has newer
                         src/ commits. For suites that deliberately run on the current
@@ -569,12 +528,38 @@ while [[ $# -gt 0 ]]; do
         --stop-on-failure)  STOP_ON_FAILURE=true; shift ;;
         --startup-retry)    STARTUP_RETRY_SECS="$2"; shift 2 ;;
         --build-image)      BUILD_IMAGE=true; shift ;;
+        --image)            IMAGE="$2"; shift 2 ;;
+        --max-bad-rate)     MAX_BAD_RATE="$2"; shift 2 ;;
         --allow-stale-image) ALLOW_STALE_IMAGE=true; shift ;;
         --output-dir)       RUNNER_OUTPUT_DIR="$2"; shift 2 ;;
         --repeat)           REPEAT="$2"; REPEAT_SET=true; shift 2 ;;
         -h|--help)          print_help; exit 0 ;;
         *)                  log_error "Unknown option: $1"; echo "Run with --help for usage."; exit 1 ;;
     esac
+done
+
+for given in "--resume:$RESUME_FROM" "--pause:$PAUSE_BETWEEN_RUNS" "--startup-retry:$STARTUP_RETRY_SECS"; do
+    if ! [[ "${given#*:}" =~ ^[0-9]+$ ]]; then
+        log_error "${given%%:*} must be a number (got: ${given#*:})"
+        exit 1
+    fi
+done
+if [[ -n "$IMAGE" && "$BUILD_IMAGE" = true ]]; then
+    log_error "--image can't be combined with --build-image"
+    exit 1
+fi
+
+# --skip 2,5-7 becomes the list 2 5 6 7
+SKIP_RUNS=()
+IFS=',' read -ra SKIP_ITEMS <<< "$SKIP_RUNS_RAW"
+for item in ${SKIP_ITEMS[@]+"${SKIP_ITEMS[@]}"}; do
+    item="${item//[[:space:]]/}"
+    if [[ "$item" =~ ^([0-9]+)(-([0-9]+))?$ ]]; then
+        for ((n=BASH_REMATCH[1]; n<=${BASH_REMATCH[3]:-BASH_REMATCH[1]}; n++)); do SKIP_RUNS+=("$n"); done
+    else
+        log_error "--skip takes run numbers and ranges, such as 2,5-7 (got: $SKIP_RUNS_RAW)"
+        exit 1
+    fi
 done
 
 # -----------------------------------------------------------------------------
@@ -841,8 +826,12 @@ define_runs() {
         while IFS= read -r line || [[ -n "$line" ]]; do
             line_num=$((line_num + 1))
             # Skip comments and blank lines
-            line="$(echo "$line" | sed 's/#.*//' | xargs)"
+            line="$(printf '%s\n' "$line" | sed -E 's/(^|[[:space:]])#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//')"
             [[ -z "$line" ]] && continue
+            if ! printf '%s\n' "$line" | xargs -n1 true 2>/dev/null; then
+                log_error "$CUSTOM_FILE line $line_num: unbalanced quotes"
+                exit 1
+            fi
             LABELS+=("custom run #${line_num}")
             RUNS+=("$line")
         done < "$CUSTOM_FILE"
@@ -858,7 +847,7 @@ define_runs
 # so the post-suite aggregation can gather each config's repeats. See BACKLOG §25.
 # A single run is not a result (review F3): the headline suites default to
 # three repeats so the aggregate can issue a CONSISTENT / MIXED verdict.
-if [[ "$REPEAT_SET" = false && ( "$SUITE" == "rebaseline" || "$SUITE" == "epsilon" || "$SUITE" == "fitted" || "$SUITE" == "placement" || "$SUITE" == "baseline" || "$SUITE" == "saturation" || "$SUITE" == "kvevents" || "$SUITE" == "kvreset" || "$SUITE" == "kvrepl" ) ]]; then
+if [[ "$REPEAT_SET" = false && ( "$SUITE" == "rebaseline" || "$SUITE" == "epsilon" || "$SUITE" == "fitted" || "$SUITE" == "placement" || "$SUITE" == "baseline" || "$SUITE" == "saturation" || "$SUITE" == "kvevents" || "$SUITE" == "kvreset" || "$SUITE" == "kvrepl" || "$SUITE" == "all" ) ]]; then
     REPEAT=3
     log_info "Suite '$SUITE' defaults to --repeat 3 (pass --repeat 1 for a smoke run)"
 fi
@@ -990,7 +979,8 @@ RUNNER_LOG="${RUNNER_OUTPUT_DIR}/runner_$(date +%Y%m%d_%H%M%S).log"
 RUNNER_SUMMARY="${RUNNER_OUTPUT_DIR}/runner_summary_$(date +%Y%m%d_%H%M%S).md"
 
 # Log to file and terminal
-exec > >(tee -a "$RUNNER_LOG") 2>&1
+# tee must outlive a Ctrl+C, or the summary writes into a closed pipe
+exec > >(trap '' INT TERM HUP; exec tee -a "$RUNNER_LOG") 2>&1
 
 # Compute total estimated time
 TOTAL_EST=0
@@ -1024,9 +1014,11 @@ echo ""
 # then reuses it (and passes bench.sh's freshness check).
 # -----------------------------------------------------------------------------
 # Flags forwarded verbatim to every bench.sh invocation.
-EXTRA_BENCH_ARGS=""
+EXTRA_BENCH_ARGS=()
+[[ -n "$IMAGE" ]] && EXTRA_BENCH_ARGS+=(--image "$IMAGE")
+[[ -n "$MAX_BAD_RATE" ]] && EXTRA_BENCH_ARGS+=(--max-bad-rate "$MAX_BAD_RATE")
 if [[ "$ALLOW_STALE_IMAGE" = true ]]; then
-    EXTRA_BENCH_ARGS+=" --allow-stale-image"
+    EXTRA_BENCH_ARGS+=(--allow-stale-image)
     log_warn "--allow-stale-image: every run benchmarks the existing ranvier:latest even though this checkout has newer src/ commits; each manifest records the override"
 fi
 
@@ -1046,7 +1038,7 @@ fi
 # Execute runs
 # -----------------------------------------------------------------------------
 
-RESULTS=()       # "pass" or "fail" per run
+RESULTS=()       # "pass", "earlier" (passed in an earlier session), "fail" or "skipped" per run
 DURATIONS=()     # elapsed seconds per run
 REPORT_DIRS=()   # output directory per run (may have multiple for --compare)
 RUN_METRICS=()   # short metric summary per run
@@ -1060,34 +1052,36 @@ INTERRUPTED=false
 ACTUAL_SUM=0
 ESTIMATED_SUM=0
 
-# SIGINT trap: mark interrupted so we produce a summary with whatever completed
-handle_sigint() {
+# Ctrl+C reaches bench.sh too, which cleans up and exits. The loop below then ends, and
+# the summary covers whatever completed.
+handle_signal() {
     echo ""
-    log_warn "Interrupted (Ctrl+C) — producing summary for completed runs..."
+    log_warn "Interrupted: writing the summary for the completed runs..."
     INTERRUPTED=true
-
-    # If we're mid-run, mark it as failed
-    if [[ ${#RESULTS[@]} -lt $TOTAL_RUNS ]]; then
-        local remaining=$((TOTAL_RUNS - ${#RESULTS[@]}))
-        for ((j=0; j<remaining; j++)); do
-            if [[ $j -eq 0 ]]; then
-                RESULTS+=("fail")
-                NOW_TS=$(date +%s)
-                DURATIONS+=($((NOW_TS - RUN_START_TS)))
-                REPORT_DIRS+=("-")
-                RUN_METRICS+=("")
-                FAILED=$((FAILED + 1))
-            else
-                RESULTS+=("skipped")
-                DURATIONS+=(0)
-                REPORT_DIRS+=("-")
-                RUN_METRICS+=("")
-                SKIPPED=$((SKIPPED + 1))
-            fi
-        done
-    fi
 }
-trap handle_sigint INT
+trap handle_signal INT TERM HUP
+
+# One line per finished run: <number> <result> <report dirs> <arguments>. A later
+# --resume or --skip takes the results of the runs it leaves out from here.
+STATE_FILE="${RUNNER_OUTPUT_DIR}/runner_state.tsv"
+earlier_dirs() {  # report dirs of run $1 with arguments $2, if its last recorded result is a pass
+    [[ -f "$STATE_FILE" ]] || return 0
+    awk -F'\t' -v num="$1" -v args="$2" \
+        '$1 == num && $4 == args { dirs = ($2 == "pass") ? $3 : "" } END { print dirs }' "$STATE_FILE"
+}
+
+# Runs bench.sh for run $i. Sets EXIT_CODE, and NEW_DIRS to the report directories it made.
+execute_run() {
+    local before after
+    split_args "${RUNS[$i]}"
+    before=$(ls -d "${RUNNER_OUTPUT_DIR}"/*/ 2>/dev/null | sort) || true
+    EXIT_CODE=0
+    bash "$BENCH_SH" "${ARGS[@]}" --output-dir "$RUNNER_OUTPUT_DIR" ${EXTRA_BENCH_ARGS[@]+"${EXTRA_BENCH_ARGS[@]}"} || EXIT_CODE=$?
+    after=$(ls -d "${RUNNER_OUTPUT_DIR}"/*/ 2>/dev/null | sort) || true
+    NEW_DIRS=$(comm -13 <(echo "$before") <(echo "$after") 2>/dev/null || echo "")
+    # bench.sh was stopped by a signal, whether or not this script saw it
+    case "$EXIT_CODE" in 129|130|143) INTERRUPTED=true ;; esac
+}
 
 for ((i=0; i<TOTAL_RUNS; i++)); do
     [[ "$INTERRUPTED" == true ]] && break
@@ -1095,9 +1089,15 @@ for ((i=0; i<TOTAL_RUNS; i++)); do
 
     # Handle --resume / --skip
     if should_skip "$RUN_NUM"; then
-        RESULTS+=("skipped")
+        KNOWN_DIRS=$(earlier_dirs "$RUN_NUM" "${RUNS[$i]}")
+        if [[ -n "$KNOWN_DIRS" ]]; then
+            RESULTS+=("earlier")
+            REPORT_DIRS+=("$KNOWN_DIRS")
+        else
+            RESULTS+=("skipped")
+            REPORT_DIRS+=("-")
+        fi
         DURATIONS+=(0)
-        REPORT_DIRS+=("-")
         RUN_METRICS+=("")
         SKIPPED=$((SKIPPED + 1))
         continue
@@ -1121,6 +1121,7 @@ for ((i=0; i<TOTAL_RUNS; i++)); do
     # Calculate remaining estimate: this run + future runs + pauses
     REMAINING_EST=$RUN_EST
     for ((k=i+1; k<TOTAL_RUNS; k++)); do
+        should_skip "$((k + 1))" && continue
         FUTURE_EST=$(estimate_run_seconds "${RUNS[$k]}")
         if [[ $ESTIMATED_SUM -gt 0 ]]; then
             FUTURE_EST=$((FUTURE_EST * SCALE_100 / 100))
@@ -1135,38 +1136,28 @@ for ((i=0; i<TOTAL_RUNS; i++)); do
     echo ""
     log_info "Elapsed: $(fmt_duration $SUITE_ELAPSED) | This run: ~$(fmt_duration $RUN_EST) | Remaining: ~$(fmt_duration $REMAINING_EST)${ETA_TIME:+ | ETA: $ETA_TIME}"
 
-    # Snapshot existing report directories before the run
-    DIRS_BEFORE=$(ls -d "${RUNNER_OUTPUT_DIR}"/*/ 2>/dev/null | sort) || true
-
     RUN_START_TS=$(date +%s)
-
-    # Run bench.sh, capturing exit code
-    set +e
-    bash "$BENCH_SH" ${RUNS[$i]} --output-dir "$RUNNER_OUTPUT_DIR" $EXTRA_BENCH_ARGS
-    EXIT_CODE=$?
-    set -e
-
+    execute_run
     RUN_END_TS=$(date +%s)
     RUN_ELAPSED=$((RUN_END_TS - RUN_START_TS))
 
     # A run that dies within STARTUP_RETRY_SECS never measured anything (vLLM
     # or Ranvier failed to come up), so one immediate retry costs nothing in
     # comparability. A run that fails later is a real failure and stays one.
-    if [[ $EXIT_CODE -ne 0 && $STARTUP_RETRY_SECS -gt 0 && $RUN_ELAPSED -lt $STARTUP_RETRY_SECS ]]; then
+    if [[ $EXIT_CODE -ne 0 && "$INTERRUPTED" != true && $STARTUP_RETRY_SECS -gt 0 && $RUN_ELAPSED -lt $STARTUP_RETRY_SECS ]]; then
         log_warn "Run $RUN_NUM failed after ${RUN_ELAPSED}s (< ${STARTUP_RETRY_SECS}s: start-up failure, nothing measured); retrying once in ${PAUSE_BETWEEN_RUNS}s"
-        sleep "$PAUSE_BETWEEN_RUNS"
-        RETRY_START_TS=$(date +%s)
-        set +e
-        bash "$BENCH_SH" ${RUNS[$i]} --output-dir "$RUNNER_OUTPUT_DIR" $EXTRA_BENCH_ARGS
-        EXIT_CODE=$?
-        set -e
-        RUN_END_TS=$(date +%s)
-        RUN_ELAPSED=$((RUN_END_TS - RETRY_START_TS))
-        if [[ $EXIT_CODE -eq 0 ]]; then
-            log_ok "Run $RUN_NUM retry succeeded"
-            LABELS[$i]="${LABELS[$i]} (retried after start-up failure)"
-        else
-            log_error "Run $RUN_NUM retry failed too (exit code $EXIT_CODE after ${RUN_ELAPSED}s)"
+        sleep "$PAUSE_BETWEEN_RUNS" || true
+        if [[ "$INTERRUPTED" != true ]]; then
+            RETRY_START_TS=$(date +%s)
+            execute_run
+            RUN_END_TS=$(date +%s)
+            RUN_ELAPSED=$((RUN_END_TS - RETRY_START_TS))
+            if [[ $EXIT_CODE -eq 0 ]]; then
+                log_ok "Run $RUN_NUM retry succeeded"
+                LABELS[$i]="${LABELS[$i]} (retried after start-up failure)"
+            else
+                log_error "Run $RUN_NUM retry failed too (exit code $EXIT_CODE after ${RUN_ELAPSED}s)"
+            fi
         fi
     fi
     DURATIONS+=($RUN_ELAPSED)
@@ -1176,14 +1167,14 @@ for ((i=0; i<TOTAL_RUNS; i++)); do
     ACTUAL_SUM=$((ACTUAL_SUM + RUN_ELAPSED))
     ESTIMATED_SUM=$((ESTIMATED_SUM + RAW_EST))
 
-    # Find new report directories by diffing before/after snapshots
-    DIRS_AFTER=$(ls -d "${RUNNER_OUTPUT_DIR}"/*/ 2>/dev/null | sort) || true
-    NEW_DIRS=$(comm -13 <(echo "$DIRS_BEFORE") <(echo "$DIRS_AFTER") 2>/dev/null || echo "")
     if [[ -n "$NEW_DIRS" ]]; then
         REPORT_DIRS+=("$(echo "$NEW_DIRS" | tr '\n' ',' | sed 's/,$//')")
     else
         REPORT_DIRS+=("-")
     fi
+
+    printf '%s\t%s\t%s\t%s\n' "$RUN_NUM" "$([[ $EXIT_CODE -eq 0 ]] && echo pass || echo fail)" \
+        "${REPORT_DIRS[$i]}" "${RUNS[$i]}" >> "$STATE_FILE"
 
     if [[ $EXIT_CODE -eq 0 ]]; then
         log_ok "Run $RUN_NUM completed in $(fmt_duration $RUN_ELAPSED)"
@@ -1196,43 +1187,13 @@ for ((i=0; i<TOTAL_RUNS; i++)); do
             echo ""
             while IFS= read -r dir; do
                 [[ -z "$dir" ]] && continue
-                local_log="${dir}benchmark.log"
-                if [[ -f "$local_log" ]]; then
-                    # Derive a label from the directory name (e.g., "round_robin" or "prefix")
-                    dir_base=$(basename "$dir")
-                    mode_label=$(echo "$dir_base" | grep -oP '(round_robin|prefix|random)' || echo "$dir_base")
-                    extract_metrics "$local_log" "$mode_label"
-                    extract_bucket_improvement "$local_log" "$mode_label"
-
-                    # Capture one-line summary for the final table
-                    json_line=$(grep "BENCHMARK_STATS_JSON:" "$local_log" 2>/dev/null | tail -1 | sed 's/.*BENCHMARK_STATS_JSON://' || echo "")
-                    if [[ -n "$json_line" ]]; then
-                        # Parse the JSON rather than grepping it: per-bucket stats repeat
-                        # these keys, and a grep returns every occurrence (one table cell
-                        # became five lines of numbers). Only the top-level values are wanted.
-                        hr=$(echo "$json_line" | python3 -c 'import json,sys
-try:
-    j = json.loads(sys.stdin.read())
-    v = j.get("route_consistency_pct", j.get("cache_hit_rate_pct"))
-    print("" if v is None else "%.1f" % v)
-except Exception:
-    pass' 2>/dev/null || echo "")
-                        ti=$(echo "$json_line" | python3 -c 'import json,sys
-try:
-    v = json.loads(sys.stdin.read()).get("ttft_improvement_pct")
-    print("" if v is None else "%.1f" % v)
-except Exception:
-    pass' 2>/dev/null || echo "")
-                        if [[ -n "$hr" ]]; then
-                            METRIC_SUMMARY+="${mode_label}: ${hr}% hit"
-                            [[ -n "$ti" ]] && METRIC_SUMMARY+=", ${ti}% improv"
-                            METRIC_SUMMARY+=" | "
-                        fi
-                    fi
-                fi
+                [[ -f "${dir}benchmark.log" ]] || continue
+                mode_label=$(basename "$dir" | sed -E 's/^[0-9]+_[0-9]+_[0-9]+gpu_//')
+                figures=$(extract_metrics "${dir}benchmark.log")
+                [[ -z "$figures" ]] && continue
+                echo -e "    ${BOLD}${mode_label}:${NC} ${figures}"
+                METRIC_SUMMARY+="${METRIC_SUMMARY:+; }${mode_label}: ${figures}"
             done <<< "$NEW_DIRS"
-            # Trim trailing " | "
-            METRIC_SUMMARY="${METRIC_SUMMARY% | }"
         fi
         RUN_METRICS+=("$METRIC_SUMMARY")
     else
@@ -1267,13 +1228,19 @@ except Exception:
         done
         if [[ -n "$NEXT_ACTIVE" ]]; then
             log_info "Pausing ${PAUSE_BETWEEN_RUNS}s before next run (GPU cooldown)..."
-            sleep "$PAUSE_BETWEEN_RUNS"
+            sleep "$PAUSE_BETWEEN_RUNS" || true
         fi
     fi
 done
 
-# Restore default SIGINT behavior for summary section
-trap - INT
+# Restore the default signal behaviour for the summary
+trap - INT TERM HUP
+
+# Runs that an interruption kept from starting
+while [[ ${#RESULTS[@]} -lt $TOTAL_RUNS ]]; do
+    RESULTS+=("skipped"); DURATIONS+=(0); REPORT_DIRS+=("-"); RUN_METRICS+=("")
+    SKIPPED=$((SKIPPED + 1))
+done
 
 RUNNER_END_TS=$(date +%s)
 RUNNER_ELAPSED=$((RUNNER_END_TS - RUNNER_START_TS))
@@ -1307,6 +1274,7 @@ for ((i=0; i<TOTAL_RUNS; i++)); do
         pass)    STATUS_FMT="${GREEN}pass${NC}" ;;
         fail)    STATUS_FMT="${RED}FAIL${NC}" ;;
         skipped) STATUS_FMT="${YELLOW}skip${NC}" ;;
+        earlier) STATUS_FMT="${GREEN}done${NC}" ;;  # in an earlier session
     esac
 
     if [[ "$DUR" -eq 0 ]]; then
@@ -1396,7 +1364,7 @@ if [[ "$REPEAT" -gt 1 ]]; then
         SINGLE_DIRS=()
         for ((i=0; i<TOTAL_RUNS; i++)); do
             [[ "${GROUP_OF[$i]}" == "$g" ]] || continue
-            [[ "${RESULTS[$i]}" == "pass" ]] || continue
+            [[ "${RESULTS[$i]}" == "pass" || "${RESULTS[$i]}" == "earlier" ]] || continue
             rdir_csv="${REPORT_DIRS[$i]}"
             [[ -z "$rdir_csv" || "$rdir_csv" == "-" ]] && continue
             IFS=',' read -ra _dirs <<< "$rdir_csv" || true
@@ -1405,7 +1373,7 @@ if [[ "$REPEAT" -gt 1 ]]; then
                 # Per-arm warm-up dirs (warmup_prefix_*, warmup_round_robin_*) also match the
                 # arm patterns below but hold warmup.log, not benchmark.log; passing one to the
                 # aggregator makes it exit before writing anything. They are not results.
-                [[ "$base" == warmup_* ]] && continue
+                [[ "$base" == warmup_* || -f "$d/FAILED" ]] && continue
                 if echo "$base" | grep -qE 'round_robin|random|least_loaded|_hash'; then
                     RR_DIRS+=("$d")
                 elif echo "$base" | grep -qE 'prefix'; then
@@ -1423,6 +1391,11 @@ if [[ "$REPEAT" -gt 1 ]]; then
         if [[ ${#PREFIX_DIRS[@]} -ge 2 && ${#RR_DIRS[@]} -ge 2 ]]; then
             log_info "A/B aggregate: $glabel (${#PREFIX_DIRS[@]} prefix vs ${#RR_DIRS[@]} rr)"
             python3 "$PARSER" aggregate "${PREFIX_DIRS[@]}" --baseline "${RR_DIRS[@]}" \
+                ${MAX_BAD_RATE:+--max-bad-rate "$MAX_BAD_RATE"} \
+                --json "$out_json" || log_warn "aggregate failed for: $glabel"
+        elif [[ ${#RR_DIRS[@]} -eq 0 && ${#PREFIX_DIRS[@]} -ge 2 ]]; then
+            log_info "Single-arm aggregate: $glabel (${#PREFIX_DIRS[@]} prefix runs)"
+            python3 "$PARSER" aggregate "${PREFIX_DIRS[@]}" \
                 --json "$out_json" || log_warn "aggregate failed for: $glabel"
         elif [[ ${#SINGLE_DIRS[@]} -ge 2 ]]; then
             log_info "Single-arm aggregate: $glabel (${#SINGLE_DIRS[@]} runs)"
@@ -1445,13 +1418,10 @@ else
     log_warn "$FAILED of $TOTAL_RUNS benchmarks failed"
 fi
 
-# Suggest comparison if we have results
-if [[ $PASSED -ge 2 ]]; then
+if [[ $PASSED -ge 1 ]]; then
     echo ""
-    log_info "To compare results across runs:"
-    echo "  python3 tests/integration/results_parser.py compare \\"
-    echo "    ${RUNNER_OUTPUT_DIR}/*round_robin*/benchmark.log \\"
-    echo "    ${RUNNER_OUTPUT_DIR}/*prefix*/benchmark.log"
+    log_info "Per-run comparisons: ${RUNNER_OUTPUT_DIR}/compare_*.txt"
 fi
 
+[[ "$INTERRUPTED" == true ]] && exit 130
 exit $FAILED
