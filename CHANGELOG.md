@@ -6,16 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.6.1] - 2027-01-01
+
+One fix: requests of more than about 16 KB (roughly 4,000 tokens) no longer fail when the backend has
+closed an idle connection. **Recommended for everyone who sends prompts that long.** Every 2.x release
+before this one has the bug, and vLLM's default settings trigger it.
+
+### Upgrade notes
+
+**From 2.6.0 there is nothing to change.** Routing, error responses, and the gossip and SQLite formats
+are the same. If you were affected, you will see:
+
+- **Fewer failures** in `seastar_ranvier_http_requests_failed`, which also counts other failures.
+- **More retries** in `seastar_ranvier_stale_connection_retries_total`, which now includes large requests.
+- **Fewer backends taken out of rotation,** because a closed idle connection no longer counts against the
+  circuit breaker.
+
+**If you can't upgrade yet,** set `RANVIER_POOL_IDLE_TIMEOUT=4` (`pool.idle_timeout_seconds`), so that
+Ranvier drops idle connections before vLLM does.
+
+From 2.5.x, read the 2.6.0 upgrade notes too. From 2.5.0, also the 2.5.1 ones, from 2.4.x the 2.5.0
+ones, and from 2.3.x or older the 2.4.0 ones.
+
 ### Fixed
 
 - **Large requests failed when the backend had closed an idle connection.** vLLM closes a connection after
-  5 seconds without a request, and Ranvier keeps it in its pool for up to 60. A request of more than about
-  16 KB (roughly 4,000 tokens) that met such a connection failed with status 502, and counted against the
-  backend's circuit breaker. Ranvier now sends it again on a new connection, as it already did for smaller
-  requests, and a closed idle connection no longer counts against the circuit breaker.
-  **You are affected** if your prompts are that long and a backend sometimes gets no request for
-  5 seconds. `seastar_ranvier_http_requests_failed` counts these requests together with other failures.
-  **Without upgrading,** set `RANVIER_POOL_IDLE_TIMEOUT=4` (`pool.idle_timeout_seconds`).
+  5 seconds without a request, and Ranvier keeps it in its pool for up to 60. A small request that met
+  such a connection was sent again on a new one. A request of more than about 16 KB already failed while
+  it was being sent, and was not repeated: the client got status 502, or before 2.4.0 a status 200 with an
+  error in the response. Ranvier now repeats large requests too, at most `max_stale_retries` times
+  (default 1).
 
 ### Benchmark tooling
 
@@ -33,6 +53,11 @@ answers. No comparison changes direction, but some figures change:
 - Prefixes that are longer than the model's context are cut to fit.
 - `bench-runner.sh --resume` and `--skip` keep the results of earlier runs in the aggregates, and Ctrl+C
   ends the suite with a summary.
+
+### Measurement status
+
+- **Not re-run on GPU hardware.** The published time-to-first-token figures still include the delay that
+  2.4.0 removed, and now carry a correction for the failed requests.
 
 ## [2.6.0] - 2026-12-31
 

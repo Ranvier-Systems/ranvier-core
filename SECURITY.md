@@ -17,9 +17,9 @@ report is out of scope or not a vulnerability, you will be told why.
 
 | Version | Supported |
 |---|---|
-| 2.4.x (latest release) | yes |
+| 2.6.x (latest release) | yes |
 | `main` (unreleased) | best effort |
-| 2.3.x and older | no, upgrade to 2.4.x |
+| 2.5.x and older | no, upgrade to 2.6.x |
 
 ## Scope
 

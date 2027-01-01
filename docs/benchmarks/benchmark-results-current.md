@@ -50,8 +50,8 @@ both arms of each run.
 **Cause.** vLLM closes a connection after 5 idle seconds, and Ranvier kept it in its pool for up to 60.
 Ranvier repeated a small request that met such a connection, but one of more than about 16 KB (roughly
 4,000 tokens) already failed while it was being sent, and that was not repeated. Before 2.4.0 the client got status
-200 with an error event, which the benchmark client did not recognise. From 2.4.0 on it got status 502. The
-fix is in the first release after 2.6.0.
+200 with an error event, which the benchmark client did not recognise. From 2.4.0 on it got status 502.
+Fixed in 2.6.1.
 
 **Effect.** The estimates below leave the failed requests out. They come from the archived raw runs: the
 failed requests are the fastest ones, so the median of the rest is a higher percentile in Locust's table.
