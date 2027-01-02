@@ -41,7 +41,9 @@ Environment Variables:
         RANVIER_METRICS{N}_PORT - Metrics port for node N (default: 9180)
 
     Benchmark Configuration:
-        BENCHMARK_MODE        - "prefix" (default), "hash", or "random"
+        BENCHMARK_MODE        - "prefix" (default), "hash", "random", "least_loaded", or
+                                "direct": skip Ranvier and send each request to the next
+                                vLLM backend in turn (plain round robin)
         PROMPT_DISTRIBUTION   - "mixed", "short", "medium", "long", "large-prefix", "stress", "file"
         SHARED_PREFIX_RATIO   - Ratio of requests sharing prefixes (default: 0.7)
         P99_LATENCY_THRESHOLD_MS - P99 TTFT threshold in ms (default: 5000)
@@ -86,8 +88,19 @@ Environment Variables:
         LARGE_PREFIX_MIN_TOKENS - Minimum prefix size (default: 2000)
         LARGE_PREFIX_MAX_TOKENS - Maximum prefix size (default: 8000)
         NUM_LARGE_PREFIXES      - Number of unique prefixes to generate (default: 50)
-        PREFIX_SEED             - RNG seed for the stress/large-prefix pool (default: 42),
-                                  so warm-up and both A/B arms generate identical prefixes
+        PREFIX_SEED             - RNG seed of the workload (default: 42): the prefix pool and
+                                  the prompt of every request, so both A/B arms get the same
+        PREFIX_SKEW             - Zipf exponent of the prefixes' popularity (default: 0, all
+                                  equally popular; 1 = the n-th prefix gets 1/n of the first's)
+        QUESTION_TOKENS         - Average size of the text after a shared prefix that no other
+                                  request has (default: 300; 0 = repeat the same questions)
+
+    Load:
+        BENCH_RATE              - Open loop: start this many requests per second at random
+                                  (Poisson) times, however slow the replies are. The number of
+                                  users is then only the limit on requests in flight.
+        BENCH_PACING_S          - Every user starts a request every N seconds
+        (neither)               - Closed loop: a user waits 0.5-2 s after each reply
 
     Client-Side Tokenization:
         CLIENT_TOKENIZE         - Enable client-side tokenization (default: false)
@@ -155,6 +168,8 @@ Official Datasets (ShareGPT format, commonly used for LLM benchmarks):
         huggingface-cli download lmsys/lmsys-chat-1m --include "*.jsonl" --local-dir ./data
 """
 
+import hashlib
+import itertools
 import json
 import logging
 import os
@@ -591,8 +606,10 @@ def _build_ranvier_metrics_list(num_nodes: int) -> List[str]:
 RANVIER_NODES = _build_ranvier_nodes_list(NUM_RANVIER_NODES)
 RANVIER_METRICS = _build_ranvier_metrics_list(NUM_RANVIER_NODES)
 
-# Benchmark mode: "prefix" for ART+hash, "hash" for hash-only, "random" for baseline
+# Benchmark mode: what the servers run ("prefix", "hash", "random", "least_loaded"),
+# or "direct" to leave Ranvier out
 BENCHMARK_MODE = os.environ.get("BENCHMARK_MODE", "prefix")
+DIRECT_TO_BACKENDS = BENCHMARK_MODE == "direct"
 
 # The server accepts "round_robin" as an alias for "random" (config_loader.cpp:
 # `"random" || "round_robin"` -> RoutingMode::RANDOM) but reports the CANONICAL
@@ -684,6 +701,13 @@ NUM_LARGE_PREFIXES = int(os.environ.get("NUM_LARGE_PREFIXES", "50"))
 # different prefix bytes and sizes, and warm-up would prime prefixes the main
 # run never sends. Same role as CHURN_SEED for the churn workload.
 PREFIX_SEED = int(os.environ.get("PREFIX_SEED", "42"))
+# Until 2027 every request with the same large prefix was the same request, byte for
+# byte: 97% of the 50-prefix workload was an exact repeat, and a cache hit left nothing
+# to compute. Real requests share a prefix and then differ.
+QUESTION_TOKENS = int(os.environ.get("QUESTION_TOKENS", "300"))
+# Equal popularity is the worst case for a router without affinity; real traffic is skewed.
+PREFIX_SKEW = float(os.environ.get("PREFIX_SKEW", "0"))
+BENCH_PHASE = os.environ.get("BENCH_PHASE", "")
 
 # Cache-churn workload configuration (PROMPT_DISTRIBUTION=churn)
 #
@@ -2530,6 +2554,14 @@ def generate_large_prefix(
     return header + "\n\n".join(prefix_parts)
 
 
+def pick_prefix(prefixes: List[Tuple[str, int]]) -> Tuple[str, int]:
+    """One prefix of the pool, by popularity (see PREFIX_SKEW)."""
+    if PREFIX_SKEW <= 0:
+        return random.choice(prefixes)
+    weights = [1 / rank ** PREFIX_SKEW for rank in range(1, len(prefixes) + 1)]
+    return random.choices(prefixes, weights=weights)[0]
+
+
 # Pre-generated large prefixes for consistent routing
 _large_prefixes: List[Tuple[str, int]] = []  # (prefix_text, estimated_tokens)
 
@@ -2575,8 +2607,9 @@ def _count_backend_tokens(text: str) -> Optional[Tuple[int, int]]:
     return None
 
 
-# Room for the question and the chat template around a prefix
-PROMPT_OVERHEAD_TOKENS = 200
+# Room for the question and the chat template around a prefix. A question is at most
+# 1.5 times QUESTION_TOKENS by estimate, and estimates can be 16% too low.
+PROMPT_OVERHEAD_TOKENS = 200 + int(1.5 * 1.2 * QUESTION_TOKENS)
 
 
 def fit_prefixes_to_model(prefixes: List[Tuple[str, int]]) -> None:
@@ -2722,6 +2755,7 @@ class BenchmarkStats:
     incomplete_requests: int = 0  # Got HTTP 200, but the reply never finished
     broke_after_first_token: int = 0  # Those of the two above that had begun to answer
     killed_in_flight: int = 0     # Still running when --stop-timeout ended; not in total_requests
+    late_starts: int = 0          # Open loop: started late because every user was busy
     failure_reasons: Dict[str, int] = field(default_factory=lambda: defaultdict(int))
     incomplete_streaming_timeout: int = 0  # STREAMING_TIMEOUT hit during iter_lines()
     incomplete_read_timeout: int = 0       # ReadTimeout during iter_lines() after HTTP 200
@@ -2736,6 +2770,8 @@ class BenchmarkStats:
     # own table is approximated (100 ms buckets above 1 s), so the headline
     # P99 must come from here, not from there.
     ttft_all: List[float] = field(default_factory=list)
+    # First byte sent to last event received, per successful request
+    e2e_all: List[float] = field(default_factory=list)
 
     # TTFT by route consistency (same backend as last time for this prefix)
     ttft_cache_hit: List[float] = field(default_factory=list)
@@ -2822,6 +2858,7 @@ class BenchmarkStats:
 
             if metrics.total_time_ms:
                 self.total_generation_time_s += metrics.total_time_ms / 1000.0
+                self.e2e_all.append(metrics.total_time_ms)
             if metrics.tpot_ms is not None:
                 self.tpot_all.append(metrics.tpot_ms)
 
@@ -2872,10 +2909,17 @@ class BenchmarkStats:
             if self.cache_hits + self.cache_misses > 0:
                 cache_hit_rate = self.cache_hits / (self.cache_hits + self.cache_misses) * 100
 
-            ttft_p50 = self._percentile(self.ttft_all, 0.50)
-            ttft_p90 = self._percentile(self.ttft_all, 0.90)
-            ttft_p95 = self._percentile(self.ttft_all, 0.95)
-            ttft_p99 = self._percentile(self.ttft_all, 0.99)
+            # A lost request was never answered, so it ranks behind every answered one.
+            # Leaving it out would make an arm that loses its slowest 1% look 14% faster.
+            lost = self.failed_requests + self.incomplete_requests + self.killed_in_flight
+            ttft_p50 = self._percentile(self.ttft_all, 0.50, lost)
+            ttft_p90 = self._percentile(self.ttft_all, 0.90, lost)
+            ttft_p95 = self._percentile(self.ttft_all, 0.95, lost)
+            ttft_p99 = self._percentile(self.ttft_all, 0.99, lost)
+            # Requests with a large prefix, the ones routing is about. The overall P50 also
+            # has the 30% short ones, and flips between "hit" and "miss" when they and the
+            # hits together pass half of the requests.
+            ttft_large = self.ttft_by_bucket.get("large", []) + self.ttft_by_bucket.get("xlarge", [])
 
             kv_hit_rate = None
             if self.kv_prefix_cache_queries:
@@ -2903,8 +2947,8 @@ class BenchmarkStats:
                 if elapsed > 0:
                     output_tokens_per_sec = self.total_completion_tokens / elapsed
 
-            bad = self.failed_requests + self.incomplete_requests
-            bad_rate_pct = bad / self.total_requests * 100 if self.total_requests else 0.0
+            started = self.total_requests + self.killed_in_flight
+            bad_rate_pct = lost / started * 100 if started else 0.0
 
             # Calculate incomplete rate (percentage of requests that were incomplete)
             incomplete_rate_pct = 0.0
@@ -2921,7 +2965,7 @@ class BenchmarkStats:
                 "incomplete_no_data": self.incomplete_no_data,
                 "incomplete_connection_reset": self.incomplete_connection_reset,
                 "incomplete_rate_pct": incomplete_rate_pct,
-                "bad_request_rate_pct": bad_rate_pct,  # failed + incomplete
+                "bad_request_rate_pct": bad_rate_pct,  # failed + incomplete + killed in flight
                 "broke_after_first_token": self.broke_after_first_token,
                 "killed_in_flight": self.killed_in_flight,
                 "failure_reasons": dict(self.failure_reasons),
@@ -2931,6 +2975,15 @@ class BenchmarkStats:
                 "ttft_p95_ms": ttft_p95,
                 "ttft_p99_ms": ttft_p99,
                 "ttft_samples": len(self.ttft_all),
+                "ttft_mean_ms": self._mean(self.ttft_all),
+                "ttft_large_prefix_mean_ms": self._mean(ttft_large),
+                "ttft_large_prefix_p50_ms": self._percentile(ttft_large, 0.50),
+                "e2e_mean_ms": self._mean(self.e2e_all),
+                "e2e_p50_ms": self._percentile(self.e2e_all, 0.50, lost),
+                "e2e_p95_ms": self._percentile(self.e2e_all, 0.95, lost),
+                "e2e_p99_ms": self._percentile(self.e2e_all, 0.99, lost),
+                "offered_rate_rps": BENCH_RATE or None,
+                "late_starts": self.late_starts,
                 # Client-side same-backend affinity proxy (was misnamed cache_hit_rate_pct).
                 "cache_hits": self.cache_hits,
                 "cache_misses": self.cache_misses,
@@ -3009,8 +3062,15 @@ class BenchmarkStats:
 
             return summary
 
-    def _percentile(self, data: List[float], p: float) -> Optional[float]:
+    @staticmethod
+    def _mean(data: List[float]) -> Optional[float]:
+        return sum(data) / len(data) if data else None
+
+    def _percentile(self, data: List[float], p: float, lost: int = 0) -> Optional[float]:
         """Calculate percentile using linear interpolation (matches numpy).
+
+        ``lost`` requests have no value and rank as the slowest. A percentile that falls
+        among them is unknown; the slowest value there is, a lower bound, stands for it.
 
         For P99 with 100 samples: (100-1) * 0.99 = 98.01 -> interpolate between index 98 and 99
         This avoids the issue where int() truncation returns the max value for P99.
@@ -3021,7 +3081,7 @@ class BenchmarkStats:
         n = len(sorted_data)
 
         # Calculate interpolated index
-        idx = (n - 1) * p
+        idx = min((n + lost - 1) * p, n - 1)
         lower = int(idx)
         upper = min(lower + 1, n - 1)
 
@@ -3660,6 +3720,49 @@ def generate_prompt() -> Tuple[List[dict], str, int]:
         return messages, prefix_hash, estimate_tokens(str(messages))
 
 
+_question_sentences: List[str] = []
+
+
+def own_question(messages: List[dict], request_key: str) -> List[dict]:
+    """Put text that no other request has in front of a shared prefix's question.
+
+    The sentences are the same in every arm. The number before them is not, so that an
+    arm can't find the previous arm's blocks even if the cache was not reset.
+    """
+    if QUESTION_TOKENS <= 0 or messages[0].get("role") != "system":
+        return messages
+    if not _question_sentences:
+        _question_sentences.extend(
+            s.strip() for chunk in RAG_DOCUMENT_CHUNKS for s in re.split(r"(?<=[.:])\s+", chunk)
+            if 20 <= len(s.strip()) <= 300)
+    size = random.uniform(0.5, 1.5) * QUESTION_TOKENS
+    unique_id = hashlib.sha256(
+        f"{BENCHMARK_MODE}/{PREFIX_SEED}/{BENCH_PHASE}/{request_key}".encode()).hexdigest()[:16]
+    text = f"[{unique_id}]"
+    while True:
+        longer = f"{text} {random.choice(_question_sentences)}"
+        if estimate_tokens(longer) > size:
+            break
+        text = longer
+    last = messages[-1]
+    return messages[:-1] + [{**last, "content": f"{text}\n\n{last['content']}"}]
+
+
+def next_prompt(request_key: str) -> Tuple[List[dict], str, int]:
+    """The prompt of one request. It depends on PREFIX_SEED, the phase and the request's
+    key alone, so request N is the same in both arms whatever order the users run in.
+    """
+    state = random.getstate()
+    random.seed(f"{PREFIX_SEED}/{BENCH_PHASE}/{request_key}")
+    try:
+        messages, prefix_hash, tokens = generate_prompt()
+        if not PROMPT_FILE:
+            messages = own_question(messages, request_key)
+        return messages, prefix_hash, tokens
+    finally:
+        random.setstate(state)
+
+
 def _generate_short_prompt() -> Tuple[List[dict], str]:
     """Generate a short prompt without shared prefix."""
     prompt = random.choice(SHORT_PROMPTS)
@@ -3717,7 +3820,7 @@ def _generate_large_prefix_prompt() -> Tuple[List[dict], str, int]:
         return messages, prefix_hash, estimate_tokens(str(messages))
 
     # Select a prefix (shared for prefix-affinity routing)
-    prefix_text, token_count = random.choice(_large_prefixes)
+    prefix_text, token_count = pick_prefix(_large_prefixes)
 
     # Generate different user queries for the same prefix
     user_queries = [
@@ -3766,7 +3869,7 @@ def _generate_stress_prompt() -> Tuple[List[dict], str, int]:
             # Filter for large range
             large_prefixes = [(p, t) for p, t in _large_prefixes if 2000 <= t < 4000]
             if large_prefixes:
-                prefix_text, token_count = random.choice(large_prefixes)
+                prefix_text, token_count = pick_prefix(large_prefixes)
                 messages = [
                     {"role": "system", "content": prefix_text},
                     {"role": "user", "content": "Analyze and summarize the key points."},
@@ -3782,7 +3885,7 @@ def _generate_stress_prompt() -> Tuple[List[dict], str, int]:
             # Filter for xlarge range
             xlarge_prefixes = [(p, t) for p, t in _large_prefixes if t >= 4000]
             if xlarge_prefixes:
-                prefix_text, token_count = random.choice(xlarge_prefixes)
+                prefix_text, token_count = pick_prefix(xlarge_prefixes)
                 messages = [
                     {"role": "system", "content": prefix_text},
                     {"role": "user", "content": "Provide a comprehensive analysis."},
@@ -3883,6 +3986,11 @@ def on_test_start(environment, **kwargs):
     logger.info(f"Benchmark Mode: {BENCHMARK_MODE}")
     logger.info(f"Prompt Distribution: {PROMPT_DISTRIBUTION}")
     logger.info(f"Shared Prefix Ratio: {SHARED_PREFIX_RATIO}")
+    logger.info(f"Own text per question: ~{QUESTION_TOKENS} tokens, prefix popularity: Zipf {PREFIX_SKEW:g}, "
+                f"workload seed: {PREFIX_SEED}")
+    logger.info("Load: " + (f"{BENCH_RATE:g} requests/s, open loop" if BENCH_RATE else
+                            f"every user starts a request every {_BENCH_PACING_S:g}s" if _BENCH_PACING_S else
+                            "closed loop, 0.5-2 s between a user's requests"))
     logger.info(f"P99 Latency Threshold: {P99_LATENCY_THRESHOLD_MS}ms")
     logger.info(f"Number of Backends: {NUM_BACKENDS}")
     logger.info(f"Backends: {BACKENDS}")
@@ -3990,7 +4098,7 @@ def on_test_start(environment, **kwargs):
         fit_prefixes_to_model(_churn_prefixes)
 
     # Register backends
-    failed_registrations = register_backends_on_all_nodes()
+    failed_registrations = 0 if DIRECT_TO_BACKENDS else register_backends_on_all_nodes()
     if failed_registrations:
         abort_run(f"{failed_registrations} backend registrations failed: the nodes would "
                   "not route over the same backends")
@@ -4000,7 +4108,7 @@ def on_test_start(environment, **kwargs):
     time.sleep(5)
 
     # Verify routing mode matches expectations (catches BENCHMARK_MODE vs RANVIER_ROUTING_MODE mismatch)
-    mode_matches, actual_mode = verify_routing_mode_matches()
+    mode_matches, actual_mode = (True, None) if DIRECT_TO_BACKENDS else verify_routing_mode_matches()
     if not mode_matches:
         abort_run(f"a node runs in '{actual_mode}' mode, not in '{BENCHMARK_MODE}'")
 
@@ -4074,7 +4182,14 @@ def on_test_stop(environment, **kwargs):
     if summary['ttft_p99_ms'] is not None:
         logger.info(f"\nTTFT (raw samples, n={summary['ttft_samples']}):")
         logger.info(f"  P50: {summary['ttft_p50_ms']:.1f}ms  P90: {summary['ttft_p90_ms']:.1f}ms  "
-                    f"P95: {summary['ttft_p95_ms']:.1f}ms  P99: {summary['ttft_p99_ms']:.1f}ms")
+                    f"P95: {summary['ttft_p95_ms']:.1f}ms  P99: {summary['ttft_p99_ms']:.1f}ms  "
+                    f"mean: {summary['ttft_mean_ms']:.1f}ms")
+        if summary['ttft_large_prefix_p50_ms'] is not None:
+            logger.info(f"  Requests with a large prefix only: P50 {summary['ttft_large_prefix_p50_ms']:.1f}ms, "
+                        f"mean {summary['ttft_large_prefix_mean_ms']:.1f}ms")
+    if summary['e2e_p50_ms'] is not None:
+        logger.info(f"  Whole reply: P50 {summary['e2e_p50_ms']:.0f}ms  P95 {summary['e2e_p95_ms']:.0f}ms  "
+                    f"P99 {summary['e2e_p99_ms']:.0f}ms  mean {summary['e2e_mean_ms']:.0f}ms")
 
     # Print TTFT comparison
     logger.info(f"\nTTFT Comparison (by route consistency):")
@@ -4170,8 +4285,11 @@ def on_test_stop(environment, **kwargs):
             logger.info(f"    {reason}: {count}")
         logger.info(f"    (of these, broken off after the first token: {summary['broke_after_first_token']})")
     if summary['killed_in_flight'] > 0:
-        logger.warning(f"  {summary['killed_in_flight']} requests were still running at the end and are in "
-                       "none of these numbers. Raise --stop-timeout.")
+        logger.warning(f"  {summary['killed_in_flight']} requests were still running at the end. They count as "
+                       "lost: the slowest in the percentiles, missing elsewhere. Raise --stop-timeout.")
+    if summary['late_starts'] > 0:
+        logger.warning(f"  {summary['late_starts']} requests started late because all users were busy; their waiting "
+                       "time is in the latencies. Lower --rate, or raise --users.")
 
     # Print Ranvier internal latency breakdown (P50/P99)
     latency_breakdown = get_ranvier_latency_breakdown()
@@ -4305,25 +4423,62 @@ def on_test_stop(environment, **kwargs):
 # Locust User Class
 # ============================================================================
 
-# Open-loop pacing (BENCH_PACING_S > 0): each user issues one request every
-# BENCH_PACING_S seconds regardless of how long the previous one took, so the
-# OFFERED load is N_users / BENCH_PACING_S in both A/B arms. The default
-# between(0.5, 2) think time is a closed loop: a faster arm completes sooner,
-# its users come back sooner, and it ends up carrying 5-7% more traffic than
-# the slower arm (2026-10-02 fitted suite) — a confound at the tail once the
-# fleet is queue-bound. Pacing must exceed the slowest expected request or
-# Locust logs a warning and the loop closes again.
+# With the default think time a faster arm gets its users back sooner and carries 5-9%
+# more requests (2026-10), which costs it at the tail, and requests/s only restates the
+# latency: users / (latency + think time) predicted it to 0.4% in all 74 arms. Both arms
+# get the same load with BENCH_PACING_S, as long as every reply takes less than that, and
+# with BENCH_RATE, whose requests also come at random times like those of separate users.
 _BENCH_PACING_S = float(os.environ.get("BENCH_PACING_S", "0") or 0)
+BENCH_RATE = float(os.environ.get("BENCH_RATE", "0") or 0)
+if BENCH_RATE and (_BENCH_PACING_S or REPLAY_CONVERSATIONS):
+    raise ValueError("BENCH_RATE can't be combined with BENCH_PACING_S or PROMPT_SAMPLING=replay")
+# A request that starts later than this after its time waited for a free user
+LATE_START_S = 0.05
+
+
+class ArrivalSchedule:
+    """Start times of an open loop's requests: a Poisson process, the same in every arm."""
+
+    def __init__(self, rate: float):
+        self._rate = rate
+        self._rng = random.Random(f"arrivals/{PREFIX_SEED}/{BENCH_PHASE}")
+        self._claimed = 0
+        self._next_at = None
+
+    def claim(self) -> Tuple[int, float]:
+        """The next request's number and start time (time.perf_counter)."""
+        if self._next_at is None:
+            self._next_at = time.perf_counter() + 2  # by then all users exist
+        self._next_at += self._rng.expovariate(self._rate)
+        self._claimed += 1
+        return self._claimed, self._next_at
+
+
+_arrivals = ArrivalSchedule(BENCH_RATE) if BENCH_RATE else None
+_user_numbers = itertools.count(1)
+_direct_turns = itertools.count()
 
 
 class RealBackendUser(HttpUser):
     """Simulates users sending chat completion requests to real vLLM backends."""
 
-    wait_time = constant_pacing(_BENCH_PACING_S) if _BENCH_PACING_S > 0 else between(0.5, 2)
+    def wait_time(self):
+        if _arrivals is not None:
+            self._arrival, self._due_at = _arrivals.claim()
+            return max(0.0, self._due_at - time.perf_counter())
+        return self._pace()
+
+    def on_start(self):
+        if _arrivals is not None:
+            self.wait()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._request_count = 0
+        self._number = next(_user_numbers)
+        self._arrival, self._due_at = None, None
+        pace = constant_pacing(_BENCH_PACING_S) if _BENCH_PACING_S > 0 else between(0.5, 2)
+        self._pace = lambda: pace(self)
         self._replay = replay_turns() if REPLAY_CONVERSATIONS else None
         self._user_agent = None
         if SIMULATE_AGENTS:
@@ -4335,25 +4490,30 @@ class RealBackendUser(HttpUser):
     @task
     def chat_completion(self):
         """Send a chat completion request and collect detailed metrics."""
-        # Round-robin across Ranvier nodes
-        node_index = self._request_count % len(RANVIER_NODES)
+        # Round-robin across Ranvier nodes, or across the backends themselves
+        if DIRECT_TO_BACKENDS:
+            node_index = next(_direct_turns) % len(BACKENDS)
+            backend = BACKENDS[node_index]
+            target_url = f"http://{backend['ip']}:{backend['port']}"
+        else:
+            node_index = self._request_count % len(RANVIER_NODES)
+            target_url = RANVIER_NODES[node_index]
         self._request_count += 1
-
-        target_url = RANVIER_NODES[node_index]
 
         # Generate prompt (now returns token count for stress testing)
         turn = 0
         if self._replay is not None:
             messages, prefix_hash, estimated_tokens, turn = next(self._replay)
         else:
-            messages, prefix_hash, estimated_tokens = generate_prompt()
+            key = f"arrival{self._arrival}" if self._arrival else f"user{self._number}/{self._request_count}"
+            messages, prefix_hash, estimated_tokens = next_prompt(key)
 
         # Determine prefix size bucket for metrics tracking
         prefix_size_bucket = get_prefix_size_bucket(estimated_tokens)
 
         # Build request body based on whether client tokenization is enabled
-        # When enabled, use /v1/completions endpoint which supports prompt_token_ids
-        # This allows vLLM to skip tokenization entirely for maximum efficiency
+        # When enabled, use the /v1/completions endpoint with prompt_token_ids, which
+        # Ranvier routes by; vLLM ignores them and tokenizes the prompt itself
         token_ids = tokenize_messages(messages)
 
         if token_ids is not None:
@@ -4396,6 +4556,10 @@ class RealBackendUser(HttpUser):
         )
 
         start_time = time.perf_counter()
+        if self._due_at is not None and start_time - self._due_at > LATE_START_S:
+            # The wait for a free user is time this request spent waiting
+            start_time = self._due_at
+            _benchmark_stats.late_starts += 1
         if _benchmark_stats.first_request_at is None:
             _benchmark_stats.first_request_at = start_time
         ttft = None
@@ -4422,7 +4586,8 @@ class RealBackendUser(HttpUser):
             )
 
             # Get backend ID from response headers (Ranvier sets X-Backend-ID)
-            metrics.backend_id = get_backend_from_response(dict(resp.headers))
+            metrics.backend_id = (str(node_index + 1) if DIRECT_TO_BACKENDS
+                                  else get_backend_from_response(dict(resp.headers)))
             if metrics.backend_id is None:
                 if SINGLE_BACKEND_MODE:
                     # Single backend mode: all requests go to backend 1
@@ -4592,7 +4757,10 @@ class RealBackendUser(HttpUser):
             _benchmark_stats.record_request(metrics)
             logger.warning(f"Request to node{node_index + 1} failed: {error_msg}")
         except gevent.GreenletExit:
-            _benchmark_stats.killed_in_flight += 1
+            # Locust lets running requests finish for --stop-timeout. One that is killed
+            # sooner had only just started when the run ended, and says nothing.
+            if time.perf_counter() - start_time >= (self.environment.stop_timeout or 0):
+                _benchmark_stats.killed_in_flight += 1
             raise
         except Exception as e:
             total_time = (time.perf_counter() - start_time) * 1000

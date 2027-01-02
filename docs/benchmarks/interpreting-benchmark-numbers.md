@@ -14,8 +14,9 @@ including our own.
 |--------|---------|
 | Backends | Real GPUs (8×A100), real vLLM (v0.15.1) — not a latency simulator |
 | Backend caching | **Enabled in both arms** (`--enable-prefix-caching` / RadixAttention) |
-| Baseline arm | `random` routing (no affinity) on those same real backends |
-| Headline metric | **P99 TTFT** and **cache-hit rate** |
+| Baseline arm | Since January 2027 `least_loaded` routing, and round robin without Ranvier (`direct`), on those same backends. Until then mostly `random` routing, labelled "round-robin" |
+| Requests | Since January 2027 each has text of its own after the shared prefix, at start times that don't depend on the replies. Until then nearly all were copies of earlier ones |
+| Headline metric | **P99 TTFT**, described by P50, P95, the whole reply's time and the **KV-cache hit rate** |
 | Disclosure | Neutral cases and regressions are documented, not dropped |
 
 Two consequences worth internalizing:
@@ -54,8 +55,15 @@ Two consequences worth internalizing:
    prompt across a handful of backends makes *any* affinity router look great.
    Real value shows on high-cardinality prompts, partial-prefix overlap, and
    higher backend fan-out.
+   Do the requests differ after the shared prefix? If they are copies, a hit
+   leaves nothing to compute. Our own runs of 2026 fail this question.
 5. **One best-case run, or steady state with regressions disclosed?** A single
    cherry-picked run is not a result.
+6. **What does the baseline do with a queue?** Random routing lets queues
+   collide, so almost any router beats its P99. A prefix-aware router should be
+   compared with a load balancer: least requests, or at least round robin.
+7. **Is "more throughput" a capacity?** If each simulated user waits for a reply
+   before sending the next request, requests/s only restates the latency.
 
 ## Why the baseline dominates the headline
 
@@ -65,7 +73,7 @@ chose. The same optimized system, measured against two baselines:
 | Baseline assumption | Baseline hit rate | Typical headline shape |
 |---------------------|-------------------|------------------------|
 | Cold every request (simulated, no backend cache) | 0% | Large P50 cut (e.g. 800ms → 100ms ≈ −88%) |
-| Round-robin, backend caching on (realistic) | ≈1/N (12–49%) | Small P50 move; gain is in P99 + hit-rate |
+| Random, backend caching on | ≈1/N (12–49%) | Small P50 move; gain is in P99 + hit-rate |
 
 A "−88% over a 0% baseline" and a "−78% P99 over a 12.5% baseline" are not the
 same claim measured two ways — they are different baselines, and the second is

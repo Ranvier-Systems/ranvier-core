@@ -165,7 +165,7 @@ services:
       - RANVIER_ACCEPT_CLIENT_TOKENS=${RANVIER_ACCEPT_CLIENT_TOKENS:-1}
       # Accept client-provided prefix_token_count for prefix boundary hints
       - RANVIER_ACCEPT_CLIENT_PREFIX_BOUNDARY=${RANVIER_ACCEPT_CLIENT_PREFIX_BOUNDARY:-1}
-      # Routing mode: "prefix" for prefix-aware, "round_robin" for baseline
+      # Routing mode: "prefix", "hash", "least_loaded" or "random" ("round_robin" means random too)
       - RANVIER_ROUTING_MODE=${RANVIER_ROUTING_MODE:-prefix}
       # Multi-depth route storage: stores routes at each message boundary (Option C)
       - RANVIER_ENABLE_MULTI_DEPTH_ROUTING=${RANVIER_ENABLE_MULTI_DEPTH_ROUTING:-false}

@@ -42,6 +42,7 @@ Completed items have been archived in [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md).
 29. [Token Alignment for the Native KV-Event Stream (2026-10-16)](#29-token-alignment-for-the-native-kv-event-stream-2026-10-16)
 30. [Backend Alignment Probe for the Native KV-Event Stream (2026-10-18)](#30-backend-alignment-probe-for-the-native-kv-event-stream-2026-10-18)
 31. [2.3.0 Pre-Release Review (2026-12-26)](#31-230-pre-release-review-2026-12-26)
+32. [Benchmark Validity (2027-01-02)](#32-benchmark-validity-2027-01-02)
 
 ---
 
@@ -2507,10 +2508,12 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       ran through Ranvier, so the comparisons had the same handicap, but the absolute values are too
       high and the percentages will change. Needs the GPU rig. Include long replies, to measure what a
       send per token costs. The README and `benchmark-results-current.md` carry a note until then.
-      The failed requests found on 2026-12-31 (below) are a second reason. Order: one short run to check
-      the setup, then `--suite rebaseline`, then `--suite baseline`:
-      `./scripts/bench-runner.sh --suite rebaseline --image ghcr.io/ranvier-systems/ranvier:2.6.1`
-      (2.6.1 or later; older images fail the large requests).
+      The failed requests found on 2026-12-31 (below) are a second reason, and the findings of §32 a
+      third. **Corrected 2027-01-02:** not with `--suite rebaseline`, whose baseline is random routing,
+      but with the new default suite `headline`. First one repeat of two rows, about an hour, to check the
+      setup and the rates: `./scripts/bench-runner.sh --repeat 1 --skip 2,4 --image
+      ghcr.io/ranvier-systems/ranvier:2.6.1`. Then the same without `--repeat` and `--skip`, about 6 hours
+      and 15 minutes (2.6.1 or later; older images fail the large requests).
 - [ ] **[LOW] Offer the flush fix to Seastar.** One line in `http_chunked_data_sink_impl`:
       `future<> flush() override { return _out.flush(); }`. Then drop `src/http_chunked_flush.cpp` at
       the next Seastar bump.
@@ -2618,8 +2621,32 @@ Review of `src/` between v2.2.0 and the 2.3.0 release, by reading; nothing was b
       default) adds `prompt_token_ids` to the request, and vLLM's `/v1/completions` and
       `/v1/chat/completions` ignore the field. `/v1/completions` does accept token ids as `prompt`.
       Decide: send them that way, or remove the option.
-- [ ] **[LOW] Run the benchmark tooling's unit tests in CI.** `test_results_*.py`, `test_prom_scrape.py` and
-      `test_prompt_loader.py` need no cluster and take under a second, but only `bench-preflight.sh` runs them.
+- [ ] **[LOW] Run the benchmark tooling's unit tests in CI.** `test_results_*.py`, `test_prom_scrape.py`,
+      `test_prompt_loader.py` and `test_locust_workload.py` (needs Locust) need no cluster and take about a
+      second, but only `bench-preflight.sh` runs them.
+
+---
+
+## 32. Benchmark Validity (2027-01-02)
+
+Findings and fixes: `.dev-context/benchmark-validity-audit-2027-01-02.md`. The re-measurement is in §31.
+
+- [x] **[HIGH] Measure the right things in the GPU A/B.** The "round-robin" baseline was random routing,
+      nearly all prompts were copies, and three repeats with the same sign counted as proof. New suite
+      `headline`, baseline `direct`, open loop (`--rate`), prompts of their own, and a stricter verdict.
+- [ ] **[HIGH] Replace the published figures** once `headline` has run: README (first paragraph, metrics
+      table, Benchmark Results) and `docs/benchmarks/benchmark-results-current.md`. Until then both say
+      what is wrong with the October figures.
+- [ ] **[MEDIUM] Measure capacity.** The highest `--rate` at which each arm keeps its P99 under a limit, for
+      example in steps of 20%. Nothing measured so far shows how many more requests a fleet can carry.
+- [ ] **[MEDIUM] One row with `--ranvier-nodes 1`.** `least_loaded` sees only its own node's requests, so
+      with three nodes at a low rate it is hardly better than random. If prefix routing wins only against
+      that, the honest claim is smaller.
+- [ ] **[LOW] Compare with other prefix-aware routers** (vLLM's router, llm-d) on the same workload.
+- [ ] **[LOW] Keep every request's times.** The client writes percentiles only, so a question that comes up
+      later needs a new run.
+- [ ] **[LOW] A real round-robin mode in the server?** `round_robin` means random today. Counters per core
+      would behave almost like random, so it needs a counter per node. Otherwise say so in the docs.
 
 ---
 

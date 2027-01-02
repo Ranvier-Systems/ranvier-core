@@ -53,8 +53,10 @@ from typing import Optional, Dict, Any, List
 # A first token this fast is not a model's answer (a fully cached 8B prompt takes
 # 15 ms or more). Until 2026-12 this was 100 ms, which hid real cache hits.
 TTFT_FLOOR_MS = 10.0
-# Buckets with fewer than this many samples do not produce meaningful P50/P99.
+# A median of fewer samples than this, or a P99 of fewer than 1,000 (10 of them are
+# slower), is shown but not compared.
 MIN_BUCKET_SAMPLES = 10
+MIN_P99_SAMPLES = 1000
 # Below this baseline, an improvement-% computation divides by near-zero and
 # produces nonsense, so it is not shown.
 MIN_IMPROVEMENT_DENOMINATOR_MS = 50.0
@@ -82,12 +84,20 @@ class BenchmarkResults:
     benchmark_type: str = ""  # "mock" or "real"
     benchmark_mode: Optional[str] = None  # "prefix", "round_robin", etc.
 
-    # TTFT Percentiles
+    # TTFT percentiles. Since 2027-01 a lost request counts as the slowest one.
     p50_ttft_ms: Optional[float] = None
     p75_ttft_ms: Optional[float] = None
     p90_ttft_ms: Optional[float] = None
     p95_ttft_ms: Optional[float] = None
     p99_ttft_ms: Optional[float] = None
+    ttft_mean_ms: Optional[float] = None
+    ttft_large_prefix_mean_ms: Optional[float] = None
+    ttft_large_prefix_p50_ms: Optional[float] = None
+    # Whole reply, from the request (or from its due time, in an open loop)
+    e2e_mean_ms: Optional[float] = None
+    e2e_p50_ms: Optional[float] = None
+    e2e_p95_ms: Optional[float] = None
+    e2e_p99_ms: Optional[float] = None
     # "raw": exact percentiles over every TTFT sample (BENCHMARK_STATS_JSON).
     # "locust_table": Locust's approximated table, which rounds 1-10 s values
     # to 100 ms buckets — a ±50 ms floor on any P99 quoted from it.
@@ -164,6 +174,9 @@ class BenchmarkResults:
     failed_requests: int = 0      # Actual errors (non-2xx, timeouts, parse errors)
     incomplete_requests: int = 0  # Got HTTP 200 but terminated before TTFT recorded
     incomplete_rate_pct: float = 0.0
+    killed_in_flight: Optional[int] = None    # still running at the end; not in total_requests
+    offered_rate_rps: Optional[float] = None  # open loop (bench.sh --rate); None in a closed one
+    late_starts: Optional[int] = None         # open loop: started late, all users were busy
     failure_rate_pct: float = 0.0
     # Failed or incomplete requests in percent of all, by the client's count or by
     # Ranvier's own (http_requests_failed), whichever is higher. The client before
@@ -352,7 +365,10 @@ def parse_cache_ttft(content: str) -> Dict[str, Optional[float]]:
 # Stats copied from the client's JSON into the field of the same name.
 _PLAIN_JSON_KEYS = ("kv_prompt_tokens_cached_pct", "kv_lookups_per_prompt_token",
                     "output_tokens_per_second", "tpot_p50_ms", "tpot_p99_ms",
-                    "bad_request_rate_pct")
+                    "bad_request_rate_pct",
+                    "ttft_mean_ms", "ttft_large_prefix_mean_ms", "ttft_large_prefix_p50_ms",
+                    "e2e_mean_ms", "e2e_p50_ms", "e2e_p95_ms", "e2e_p99_ms",
+                    "killed_in_flight", "offered_rate_rps", "late_starts")
 
 
 def parse_json_stats(content: str) -> Dict[str, Any]:
@@ -1388,13 +1404,14 @@ def print_summary(results: BenchmarkResults):
 # Comparison Functions
 # =============================================================================
 
-def _bucket_problem(value: Optional[float], count: Optional[int]) -> Optional[str]:
+def _bucket_problem(value: Optional[float], count: Optional[int],
+                    min_samples: int = MIN_BUCKET_SAMPLES) -> Optional[str]:
     """Why a bucket's percentile can't be used, or None. ``count`` is the number of
     samples behind the value, or None if unknown."""
     if value is None:
         return "no data"
-    if count is not None and count < MIN_BUCKET_SAMPLES:
-        return f"under {MIN_BUCKET_SAMPLES} samples"
+    if count is not None and count < min_samples:
+        return f"under {min_samples} samples"
     if value < TTFT_FLOOR_MS:
         return f"under {TTFT_FLOOR_MS:.0f} ms: not a model's answer"
     return None
@@ -1417,11 +1434,30 @@ def _sample_tag(baseline_count: Optional[int], new_count: Optional[int]) -> str:
     return f" [n={_fmt(baseline_count)}/{_fmt(new_count)}]"
 
 
+# Standard deviation, in percent, of the change between the two arms of one A/B from
+# repeat to repeat: pooled over the 74 measured arms of October 2026, with one seed.
+_PAIR_SD_PCT = {
+    "p50_ttft_ms": 2.0, "p90_ttft_ms": 3.1, "p95_ttft_ms": 6.1, "p99_ttft_ms": 7.0,
+    "e2e_mean_ms": 1.1, "requests_per_sec": 0.8,
+}
+
+
+def _noise_floor_pct(key: str) -> float:
+    """A change of one pair of runs up to this size says nothing (two standard deviations)."""
+    if key in _PAIR_SD_PCT:
+        return 2 * _PAIR_SD_PCT[key]
+    if not key.endswith("_ms"):
+        return 1.0
+    like = "p99_ttft_ms" if "p99" in key else "p95_ttft_ms" if "p95" in key else "p50_ttft_ms"
+    return 2 * _PAIR_SD_PCT[like]
+
+
 def format_change(
     baseline: Optional[float],
     new: Optional[float],
-    lower_is_better: bool = True,
-    is_improvement_pct: bool = False
+    lower_is_better: Optional[bool] = True,
+    is_improvement_pct: bool = False,
+    noise_pct: float = 1.0,
 ) -> str:
     """Format the change between two values with percentage and direction.
 
@@ -1429,8 +1465,10 @@ def format_change(
         baseline: The baseline value
         new: The new value to compare
         lower_is_better: If True, decreases are BETTER. If False, increases are BETTER.
+            If None, neither is.
         is_improvement_pct: If True, this metric is itself an improvement percentage,
             so going from negative to positive is always BETTER.
+        noise_pct: Changes up to this many percent are called noise.
     """
     if baseline is None or new is None:
         return "N/A"
@@ -1457,32 +1495,27 @@ def format_change(
 
     pct = (diff / baseline) * 100
 
-    if lower_is_better:
-        if pct < -1:
-            indicator = "BETTER"
-        elif pct > 1:
-            indicator = "WORSE"
-        else:
-            indicator = "SAME"
+    if lower_is_better is None:
+        indicator = ""
+    elif abs(pct) <= 1:
+        indicator = "SAME"
+    elif abs(pct) <= noise_pct:
+        indicator = "within noise"
     else:
-        if pct > 1:
-            indicator = "BETTER"
-        elif pct < -1:
-            indicator = "WORSE"
-        else:
-            indicator = "SAME"
+        indicator = "BETTER" if (pct < 0) == lower_is_better else "WORSE"
 
     sign = "+" if diff > 0 else ""
     if abs(pct) > IMPROVEMENT_CAP_PCT:
-        return f"{sign}{diff:.2f} (>{sign or '-'}{IMPROVEMENT_CAP_PCT:.0f}%) {indicator}"
-    return f"{sign}{diff:.2f} ({sign}{pct:.1f}%) {indicator}"
+        return f"{sign}{diff:.2f} (>{sign or '-'}{IMPROVEMENT_CAP_PCT:.0f}%) {indicator}".rstrip()
+    return f"{sign}{diff:.2f} ({sign}{pct:.1f}%) {indicator}".rstrip()
 
 
 _ARM_LABELS = {
-    # bench.sh's "round_robin" arm is the server's uniform random mode under an
-    # alias; the benchmark has always labelled it Round-Robin and keeps doing so.
-    "round_robin": "Round-Robin",
-    "random": "Round-Robin",
+    # The server's round_robin mode is another name for its random mode. Reports from
+    # before 2027 call these arms Round-Robin.
+    "round_robin": "Random",
+    "random": "Random",
+    "direct": "Round-Robin without Ranvier",
     "hash": "Consistent-Hash",
     "least_loaded": "Least-Loaded",
     "prefix": "Prefix-Aware",
@@ -1495,9 +1528,21 @@ def _arm_label(run: BenchmarkResults, default: str) -> str:
     return _ARM_LABELS.get(mode, default)
 
 
+# What requests/s says about the arms, by whether the load was an open loop
+_LOAD_NOTES = {
+    True: "Open loop: the load is given, so requests/s says nothing about the arms.",
+    False: ("Closed loop: requests/s follows from the latency (each user waits for a reply), "
+            "so it is not capacity, and the faster arm carried more load."),
+}
+
+
+def _is_open_loop(runs: List[BenchmarkResults]) -> bool:
+    return bool(runs) and all(r.offered_rate_rps for r in runs)
+
+
 def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     """Compare two benchmark results and return formatted comparison."""
-    base_label = _arm_label(baseline, "Round-Robin")
+    base_label = _arm_label(baseline, "Baseline")
     new_label = _arm_label(new, "Prefix-Aware")
     lines = []
     lines.append("=" * 80)
@@ -1521,7 +1566,11 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     for label, run in (("baseline", baseline), ("new", new)):
         text = (f"  {label:<9} {run.total_requests} requests, {run.failed_requests} failed, "
                 f"{run.incomplete_requests} incomplete")
-        if run.server_requests_failed is not None:
+        if run.killed_in_flight:
+            text += f", {run.killed_in_flight} still running at the end"
+        if run.late_starts:
+            text += f", {run.late_starts} started late"
+        if run.server_requests_failed is not None and run.benchmark_mode != "direct":
             text += f"; Ranvier counted {run.server_requests_failed} failed of {run.server_requests_total}"
             if run.counters_differenced is False:
                 text += " (with the warm-up)"
@@ -1530,6 +1579,8 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     if bad > MAX_BAD_REQUEST_RATE_PCT:
         lines.append(f"  *** UP TO {bad:.1f}% OF THE REQUESTS FAILED OR STAYED INCOMPLETE: "
                      "don't draw conclusions from the TTFT figures ***")
+    elif bad > 0 and None not in (baseline.ttft_mean_ms, new.ttft_mean_ms):
+        lines.append(f"  The percentiles count lost requests (up to {bad:.2f}%) as the slowest ones.")
     elif bad > 0:
         lines.append(f"  The TTFT figures leave out the failed and incomplete requests (up to {bad:.2f}%).")
     if max(baseline.kv_lookups_per_prompt_token or 0, new.kv_lookups_per_prompt_token or 0) > MAX_KV_LOOKUPS_PER_TOKEN:
@@ -1578,7 +1629,8 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     lines.append("-" * 80)
     lines.append("  'consistent': the request went to the backend that served its prefix last;")
     lines.append("  'changed': it didn't, or the prefix was new. Sizes are the client's estimates.")
-    lines.append(f"  A value from under {MIN_BUCKET_SAMPLES} samples, or under {TTFT_FLOOR_MS:.0f} ms, is shown but not compared.")
+    lines.append(f"  A P50 from under {MIN_BUCKET_SAMPLES} samples, a P99 from under {MIN_P99_SAMPLES}, and a value")
+    lines.append(f"  under {TTFT_FLOOR_MS:.0f} ms are shown but not compared.")
     lines.append("")
     lines.append(f"{'Metric':<40} {'Baseline':>12} {'New':>12} {'Change':>30}")
 
@@ -1648,7 +1700,10 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
         for name, bv, nv, bc, nc in rows:
             bv_str = f"{bv:.1f}" if bv is not None else "N/A"
             nv_str = f"{nv:.1f}" if nv is not None else "N/A"
-            change_str = _bucket_problem(bv, bc) or _bucket_problem(nv, nc) or format_change(bv, nv, True)
+            need = MIN_P99_SAMPLES if "P99" in name else MIN_BUCKET_SAMPLES
+            change_str = (_bucket_problem(bv, bc, need) or _bucket_problem(nv, nc, need)
+                          or format_change(bv, nv, True, noise_pct=_noise_floor_pct(
+                              "p99_ttft_ms" if "P99" in name else "p50_ttft_ms")))
             lines.append(f"  {name:<38} {bv_str:>12} {nv_str:>12} {change_str:>30}")
 
         # Within each arm: how much faster consistent requests were at the median,
@@ -1670,13 +1725,22 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     # OVERALL TTFT
     lines.append("")
     lines.append("-" * 80)
-    lines.append("OVERALL TTFT (All Request Sizes)")
+    lines.append("OVERALL LATENCY (All Request Sizes)")
     lines.append("-" * 80)
+    lines.append("  'within noise': two runs of the same arm differ by as much.")
     lines.append("")
 
     ttft_metrics = [
+        ("ttft_mean_ms", "Mean TTFT (ms)", True),
         ("p50_ttft_ms", "P50 TTFT (ms)", True),
+        ("p95_ttft_ms", "P95 TTFT (ms)", True),
         ("p99_ttft_ms", "P99 TTFT (ms)", True),
+        ("ttft_large_prefix_mean_ms", "  Large prefix, mean (ms)", True),
+        ("ttft_large_prefix_p50_ms", "  Large prefix, P50 (ms)", True),
+        ("e2e_mean_ms", "Whole Reply, mean (ms)", True),
+        ("e2e_p50_ms", "Whole Reply, P50 (ms)", True),
+        ("e2e_p95_ms", "Whole Reply, P95 (ms)", True),
+        ("e2e_p99_ms", "Whole Reply, P99 (ms)", True),
         ("tpot_p50_ms", "P50 per Output Token (ms)", True),
         ("tpot_p99_ms", "P99 per Output Token (ms)", True),
         ("ttft_cache_hit_p50_ms", "Route-consistent P50 (ms)", True),
@@ -1693,7 +1757,8 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
             continue
         baseline_str = f"{baseline_val:.1f}" if baseline_val is not None else "N/A"
         new_str = f"{new_val:.1f}" if new_val is not None else "N/A"
-        change_str = format_change(baseline_val, new_val, lower_is_better)
+        change_str = format_change(baseline_val, new_val, lower_is_better,
+                                   noise_pct=_noise_floor_pct(key))
         lines.append(f"{name:<25} {baseline_str:>12} {new_str:>12} {change_str:>30}")
 
     # REQUEST STATS
@@ -1703,14 +1768,17 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     lines.append("-" * 80)
 
     request_metrics = [
-        ("total_requests", "Total Requests", False),
+        ("offered_rate_rps", "Offered Requests/sec", None),
+        ("total_requests", "Total Requests", None),
         ("failed_requests", "Failed (errors)", True),
         ("incomplete_requests", "Incomplete", True),
+        ("killed_in_flight", "Running at the End", True),
+        ("late_starts", "Started Late", True),
         ("incomplete_rate_pct", "Incomplete Rate (%)", True),
         ("failure_rate_pct", "Failure Rate (%)", True),
         ("bad_request_rate_pct", "Bad, client/server (%)", True),
-        ("requests_per_sec", "Requests/sec", False),
-        ("output_tokens_per_second", "Output Tokens/sec", False),
+        ("requests_per_sec", "Requests/sec", None),
+        ("output_tokens_per_second", "Output Tokens/sec", None),
         ("sync_errors", "Sync Errors", True),
     ]
 
@@ -1724,6 +1792,8 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
         new_str = f"{new_val:.1f}" if new_val is not None else "N/A"
         change_str = format_change(baseline_val, new_val, lower_is_better)
         lines.append(f"{name:<25} {baseline_str:>12} {new_str:>12} {change_str:>30}")
+
+    lines.append("  " + _LOAD_NOTES[_is_open_loop([baseline, new])])
 
     # RANVIER OVERHEAD (optional - only shown if data available)
     has_overhead = (baseline.routing_latency_p50_ms is not None or new.routing_latency_p50_ms is not None)
@@ -1964,7 +2034,8 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
     if new.kv_prefix_cache_hit_rate_pct is not None and baseline.kv_prefix_cache_hit_rate_pct is not None:
         kv_delta = new.kv_prefix_cache_hit_rate_pct - baseline.kv_prefix_cache_hit_rate_pct
         lines.append(f"  KV Prefix-Cache Hit: {baseline.kv_prefix_cache_hit_rate_pct:.1f}% -> {new.kv_prefix_cache_hit_rate_pct:.1f}% ({kv_delta:+.1f} pp)")
-    for key, name in (("p50_ttft_ms", "P50 TTFT"), ("p99_ttft_ms", "P99 TTFT")):
+    for key, name in (("p50_ttft_ms", "P50 TTFT"), ("p95_ttft_ms", "P95 TTFT"),
+                      ("p99_ttft_ms", "P99 TTFT"), ("e2e_mean_ms", "Whole reply, mean")):
         b, n = getattr(baseline, key), getattr(new, key)
         if b and n is not None:
             lines.append(f"  {name}: {b:.1f} -> {n:.1f} ms ({(n - b) / b * 100:+.1f}%)")
@@ -1989,13 +2060,15 @@ def compare_results(baseline: BenchmarkResults, new: BenchmarkResults) -> str:
 # (identical back-to-back configs giving P99 -37% vs +31%; transient hot-spotting
 # in 2-of-4 runs). A single run is not a result. These helpers aggregate N repeat
 # runs of the SAME config into median/IQR and, crucially, REFUSE TO CONCLUDE when
-# the middle 50% of the effect straddles zero — so the tooling reports "no reliable
-# effect" instead of letting a human cherry-pick the best run into a markdown table.
+# the repeats disagree or the change is no larger than noise makes it — so the tooling
+# reports "no reliable effect" instead of letting a human cherry-pick the best run.
 # See .dev-context/benchmark-tooling-review-2026-07-05.md (F3) and BACKLOG §25.
 
 # Metrics an A/B verdict can be drawn on. Of these, a smaller value is better:
 _LOWER_IS_BETTER = {
-    "p50_ttft_ms", "p75_ttft_ms", "p90_ttft_ms", "p95_ttft_ms", "p99_ttft_ms",
+    "p50_ttft_ms", "p75_ttft_ms", "p90_ttft_ms", "p95_ttft_ms", "p99_ttft_ms", "ttft_mean_ms",
+    "ttft_large_prefix_mean_ms", "ttft_large_prefix_p50_ms",
+    "e2e_mean_ms", "e2e_p50_ms", "e2e_p95_ms", "e2e_p99_ms",
     "ttft_cache_hit_p50_ms", "ttft_cache_hit_p99_ms",
     "ttft_cache_miss_p50_ms", "ttft_cache_miss_p99_ms",
     "ttft_large_hit_p50_ms", "ttft_large_hit_p99_ms",
@@ -2016,7 +2089,9 @@ _HIGHER_IS_BETTER = {
 # Numeric metrics summarized per repeat set. Explicit (not "every numeric field")
 # so the table stays readable and stable across schema growth.
 _AGG_METRICS = [
-    "p50_ttft_ms", "p90_ttft_ms", "p95_ttft_ms", "p99_ttft_ms",
+    "ttft_mean_ms", "p50_ttft_ms", "p90_ttft_ms", "p95_ttft_ms", "p99_ttft_ms",
+    "ttft_large_prefix_mean_ms", "ttft_large_prefix_p50_ms",
+    "e2e_mean_ms", "e2e_p50_ms", "e2e_p95_ms", "e2e_p99_ms",
     "tpot_p50_ms", "tpot_p99_ms",
     "cache_hit_rate_pct", "kv_prefix_cache_hit_rate_pct", "kv_prompt_tokens_cached_pct",
     "ttft_cache_miss_p99_ms", "tokens_per_second", "output_tokens_per_second",
@@ -2024,13 +2099,23 @@ _AGG_METRICS = [
     "total_requests",
 ]
 
-# Affinity-thrash hot-spot signature (paired A/B): the prefix arm's P99 is much
-# worse than round-robin's DESPITE a high cache-hit rate — routing concentrated
-# load onto a hot backend. Thresholds are deliberately loose flags, not gates.
-_HOTSPOT_P99_FACTOR = 1.25      # prefix P99 > 1.25x the RR P99
-_HOTSPOT_MIN_HIT_RATE = 80.0    # ...while cache hit rate >= 80%
-# Single-arm outlier: a repeat whose value sits above Q3 by more than this many IQRs.
-_OUTLIER_IQR_MULT = 1.5
+# The metrics of an A/B that get their own line beside the verdict.
+_DESCRIBED_METRICS = ("p50_ttft_ms", "p95_ttft_ms", "p99_ttft_ms", "ttft_mean_ms", "e2e_mean_ms")
+
+# Flag a pair whose treatment P99 is this much worse: prefix routing may have sent too
+# many requests to one backend. (Until 2027 the flag also asked for a route consistency
+# of 80%, which no measured arm has reached.)
+_HOTSPOT_P99_FACTOR = 1.25
+# Flag a repeat whose P99 is this far from the median of its arm: three times the
+# standard deviation of October's arms. (Q3 + 1.5 IQR can't be exceeded at n=3.)
+_OUTLIER_PCT = 15.0
+# More late requests than this, and the users were the limit, not the offered rate.
+MAX_LATE_START_PCT = 1.0
+# Two-sided 5% points of Student's t for n-1 degrees of freedom, and the value for a
+# standard deviation pooled over October's pairs (25 degrees of freedom).
+_T_CRITICAL = {2: 12.71, 3: 4.30, 4: 3.18, 5: 2.78, 6: 2.57, 7: 2.45, 8: 2.36}
+_T_CRITICAL_MORE = 2.31
+_T_CRITICAL_POOLED = 2.06
 
 
 def _quartiles(xs: List[float]):
@@ -2073,8 +2158,7 @@ def aggregate_runs(runs: List[BenchmarkResults],
                    metrics: Optional[List[str]] = None) -> Dict[str, Any]:
     """Single-arm aggregation: per-metric median/IQR across N repeats of one config.
 
-    Also flags per-repeat P99 outliers (value > Q3 + 1.5*IQR) — the transient
-    hot-spot signature when repeats of the *same* arm disagree wildly.
+    Also flags repeats whose P99 is far from the median of the arm.
     """
     metrics = metrics or _AGG_METRICS
     per_metric: Dict[str, Any] = {}
@@ -2086,11 +2170,11 @@ def aggregate_runs(runs: List[BenchmarkResults],
     outliers = []
     p99s = [getattr(r, "p99_ttft_ms", None) for r in runs]
     p99_summ = per_metric.get("p99_ttft_ms")
-    if p99_summ and p99_summ["n"] >= 3 and p99_summ["iqr"]:
-        threshold = p99_summ["q3"] + _OUTLIER_IQR_MULT * p99_summ["iqr"]
+    if p99_summ and p99_summ["n"] >= 3:
         for i, v in enumerate(p99s):
-            if v is not None and v > threshold:
-                outliers.append({"repeat": i + 1, "p99_ttft_ms": v, "threshold": threshold})
+            off = _pct_change(p99_summ["median"], v)
+            if off is not None and abs(off) > _OUTLIER_PCT:
+                outliers.append({"repeat": i + 1, "p99_ttft_ms": v, "off_median_pct": off})
 
     return {
         "mode": "single-arm",
@@ -2100,6 +2184,55 @@ def aggregate_runs(runs: List[BenchmarkResults],
         "worst_bad_request_rate_pct": max(((r.bad_request_rate_pct or 0.0) for r in runs), default=0.0),
         "p99_outliers": outliers,
     }
+
+
+def _judge(deltas: List[float], metric: str, n_pairs: int) -> Dict[str, Any]:
+    """Whether the percent changes of N repeats show an effect on ``metric``.
+
+    It is reliable when there are at least three repeats, all moved the same way, and
+    their mean is larger than noise makes it in 19 of 20 cases. The noise is the larger
+    of October's (see _PAIR_SD_PCT) and the repeats' own; without a figure from October
+    the repeats' own, with the much higher limit that three values allow.
+    Until 2027 three repeats with the same sign were enough. Without any real
+    difference that happens one time in four; with this rule, about one in thirty
+    (one in twelve, should the noise of a P99 be 10% instead of October's 7%).
+    """
+    summary = _summarize_metric(deltas)
+    result = {"metric": metric, "delta_pct": summary, "mean_pct": None, "needed_pct": None,
+              "agreeing_pairs": 0, "reliable": False}
+    missing = "" if len(deltas) == n_pairs else f"; {n_pairs - len(deltas)} of {n_pairs} repeats have no value for it"
+    if summary is None or summary["n"] < 2:
+        result["verdict"] = "INSUFFICIENT DATA (need >= 2 valid repeats)" + missing
+        return result
+
+    n, mean = summary["n"], statistics.fmean(deltas)
+    improved = (mean < 0) == (metric in _LOWER_IS_BETTER)
+    agreeing = sum(1 for d in deltas if d * mean > 0)
+    own_sd = statistics.stdev(deltas)
+    if metric in _PAIR_SD_PCT:
+        sd, critical = max(_PAIR_SD_PCT[metric], own_sd), _T_CRITICAL_POOLED
+    else:
+        sd, critical = own_sd, _T_CRITICAL.get(n, _T_CRITICAL_MORE)
+    needed = critical * sd / n ** 0.5
+    result.update(mean_pct=mean, needed_pct=needed, agreeing_pairs=agreeing)
+
+    direction = "IMPROVEMENT" if improved else "REGRESSION"
+    facts = (f"mean {mean:+.1f}%, median {summary['median']:+.1f}% on {metric} ({agreeing}/{n} repeats agree; "
+             f"IQR {summary['q1']:+.1f}…{summary['q3']:+.1f}; noise reaches ±{needed:.1f}%)")
+    if agreeing < n:
+        if summary["q1"] <= 0 <= summary["q3"]:
+            verdict = f"NO RELIABLE EFFECT: {facts}"
+        else:
+            verdict = f"MIXED: {facts} — not reliable: {n - agreeing} repeat(s) did not move that way"
+    elif n < 3:
+        verdict = f"CONSISTENT {direction}: {facts} — too few repeats to call reliable (need >= 3)"
+    elif abs(mean) < needed:
+        verdict = f"NO RELIABLE EFFECT: {facts} — all repeats agree, but noise alone does this"
+    else:
+        verdict = f"CONSISTENT {direction}: {facts}"
+        result["reliable"] = True
+    result["verdict"] = verdict + missing
+    return result
 
 
 def aggregate_compare(baseline_runs: List[BenchmarkResults],
@@ -2116,117 +2249,91 @@ def aggregate_compare(baseline_runs: List[BenchmarkResults],
     were ~9 points weaker than rr-first ones); with three alternating repeats the
     overall median is always an rr-first value, so the split is reported beside it.
 
-    Computes the per-pair percent change of the discriminating metric, then the
-    median and IQR of that change across repeats, and a verdict:
-      - < 2 pairs                    -> INSUFFICIENT DATA
-      - IQR straddles zero           -> NO RELIABLE EFFECT (report, do not cherry-pick)
-      - every repeat same direction  -> CONSISTENT improvement / regression
-                                        (reliable only with >= 3 repeats)
-      - otherwise                    -> MIXED: not reliable, even if the IQR clears zero
-    "reliable" means every repeat moved the same way, nothing more: with n=3 the
-    inclusive-method Q3 is the mean of the two worst repeats, so an IQR that
-    clears zero can still hide one repeat that went the other way. No
-    significance test is performed; this tool has no claim to one at n=3.
+    The verdict is _judge's on the discriminating metric; "described" has the same
+    judgement for the other main metrics, which explain the verdict and don't replace it.
     A verdict is never reliable when any run lost more than ``max_bad_rate`` percent
-    of its requests: its percentiles describe the requests that got through.
-    Also flags per-pair affinity-thrash hot-spots (treatment P99 >> baseline P99
-    at high hit rate).
+    of its requests, or when the users of an open loop could not keep up with the rate.
+    Also flags pairs whose treatment P99 is much worse than the baseline's.
     """
     if discriminating_metric not in _LOWER_IS_BETTER | _HIGHER_IS_BETTER:
         raise ValueError(f"no verdict can be drawn on '{discriminating_metric}'; choose one of: "
                          + ", ".join(sorted(_LOWER_IS_BETTER | _HIGHER_IS_BETTER)))
     n = min(len(baseline_runs), len(treatment_runs))
     pairs = list(zip(baseline_runs[:n], treatment_runs[:n]))
+    all_runs = list(baseline_runs) + list(treatment_runs)
 
-    deltas: List[float] = []
+    def _deltas(metric: str) -> List[Optional[float]]:
+        return [_pct_change(getattr(b, metric, None), getattr(t, metric, None)) for b, t in pairs]
+
+    def _judged(metric: str) -> Dict[str, Any]:
+        return _judge([d for d in _deltas(metric) if d is not None], metric, n)
+
     per_pair = []
     hotspots = []
     by_order_vals: Dict[str, List[float]] = {}
-    for i, (base, treat) in enumerate(pairs):
-        b = getattr(base, discriminating_metric, None)
-        t = getattr(treat, discriminating_metric, None)
-        d = _pct_change(b, t)
+    for i, ((base, treat), d) in enumerate(zip(pairs, _deltas(discriminating_metric))):
         order = arm_orders[i] if arm_orders and i < len(arm_orders) else None
-        per_pair.append({"repeat": i + 1, "baseline": b, "treatment": t, "pct_change": d,
+        per_pair.append({"repeat": i + 1, "baseline": getattr(base, discriminating_metric, None),
+                         "treatment": getattr(treat, discriminating_metric, None), "pct_change": d,
                          "arm_order": order})
-        if d is not None:
-            deltas.append(d)
-            if order:
-                by_order_vals.setdefault(order, []).append(d)
-        # Hot-spot: prefix (treatment) P99 much worse than RR (baseline) at high hit rate.
-        bp99 = getattr(base, "p99_ttft_ms", None)
-        tp99 = getattr(treat, "p99_ttft_ms", None)
-        thit = getattr(treat, "cache_hit_rate_pct", None)
-        if (bp99 and tp99 and thit is not None
-                and tp99 > bp99 * _HOTSPOT_P99_FACTOR and thit >= _HOTSPOT_MIN_HIT_RATE):
-            hotspots.append({"repeat": i + 1, "baseline_p99_ms": bp99,
-                             "treatment_p99_ms": tp99, "cache_hit_rate_pct": thit})
+        if d is not None and order:
+            by_order_vals.setdefault(order, []).append(d)
+        bp99, tp99 = base.p99_ttft_ms, treat.p99_ttft_ms
+        if bp99 and tp99 and tp99 > bp99 * _HOTSPOT_P99_FACTOR:
+            hotspots.append({"repeat": i + 1, "baseline_p99_ms": bp99, "treatment_p99_ms": tp99,
+                             "request_gini": treat.backend_request_gini})
 
     by_order = {
         order: {"n": len(vals), "median": statistics.median(vals), "values": vals}
         for order, vals in by_order_vals.items()
     }
 
-    lower_better = discriminating_metric in _LOWER_IS_BETTER
-    delta_summ = _summarize_metric(deltas)
-
-    def _better(d: float) -> bool:
-        return (d < 0) if lower_better else (d > 0)
-
-    agreeing = 0
-    if delta_summ is None or delta_summ["n"] < 2:
-        verdict = "INSUFFICIENT DATA (need >= 2 valid repeats)"
-        reliable = False
-    else:
-        q1, q3, med = delta_summ["q1"], delta_summ["q3"], delta_summ["median"]
-        n_valid = delta_summ["n"]
-        improved = _better(med)
-        agreeing = sum(1 for d in deltas if d != 0 and _better(d) == improved)
-        direction = "IMPROVEMENT" if improved else "REGRESSION"
-        iqr_txt = f"IQR {q1:+.1f}…{q3:+.1f}"
-        if q1 <= 0 <= q3:
-            verdict = f"NO RELIABLE EFFECT ({iqr_txt} spans zero) on {discriminating_metric}"
-            reliable = False
-        elif agreeing == n_valid and n_valid >= 3:
-            verdict = (f"CONSISTENT {direction}: median {med:+.1f}% on {discriminating_metric} "
-                       f"({agreeing}/{n_valid} repeats agree; {iqr_txt})")
-            reliable = True
-        elif agreeing == n_valid:
-            verdict = (f"CONSISTENT {direction}: median {med:+.1f}% on {discriminating_metric} "
-                       f"({agreeing}/{n_valid} repeats agree; {iqr_txt}) — "
-                       f"too few repeats to call reliable (need >= 3)")
-            reliable = False
-        else:
-            verdict = (f"MIXED: median {med:+.1f}% on {discriminating_metric} "
-                       f"({agreeing}/{n_valid} repeats agree; {iqr_txt}) — not reliable: "
-                       f"{n_valid - agreeing} repeat(s) moved the other way")
-            reliable = False
-
-    if delta_summ is not None and delta_summ["n"] < n:
-        verdict += f"; {n - delta_summ['n']} of {n} repeats have no value for it"
-    worst = max((r.bad_request_rate_pct or 0.0) for r in list(baseline_runs) + list(treatment_runs))
+    judged = _judged(discriminating_metric)
+    verdict, reliable = judged["verdict"], judged["reliable"]
+    problems = []
+    worst = max((r.bad_request_rate_pct or 0.0) for r in all_runs)
     if worst > max_bad_rate:
+        problems.append(f"up to {worst:.1f}% of a run's requests failed or stayed incomplete "
+                        f"(limit {max_bad_rate:g}%)")
+    late = max((100.0 * (r.late_starts or 0) / r.total_requests if r.total_requests else 0.0) for r in all_runs)
+    if late > MAX_LATE_START_PCT:
+        problems.append(f"up to {late:.1f}% of a run's requests started late because all users were busy "
+                        f"(limit {MAX_LATE_START_PCT:g}%): lower --rate or raise --users")
+    if problems:
         reliable = False
-        verdict = (f"NOT RELIABLE: up to {worst:.1f}% of a run's requests failed or stayed incomplete "
-                   f"(limit {max_bad_rate:g}%). Without that: {verdict}")
+        verdict = f"NOT RELIABLE: {'; '.join(problems)}. Without that: {verdict}"
 
+    baseline_agg, treatment_agg = aggregate_runs(baseline_runs), aggregate_runs(treatment_runs)
     return {
         "mode": "paired-ab",
         "worst_bad_request_rate_pct": worst,
-        "ttft_sources": sorted({(r.ttft_source or "unknown") for r in baseline_runs + treatment_runs}),
+        "worst_late_start_pct": late,
+        "ttft_sources": sorted({(r.ttft_source or "unknown") for r in all_runs}),
         "discriminating_metric": discriminating_metric,
-        "lower_is_better": lower_better,
+        "lower_is_better": discriminating_metric in _LOWER_IS_BETTER,
         "n_pairs": n,
-        "delta_pct": delta_summ,
+        "delta_pct": judged["delta_pct"],
+        "mean_pct": judged["mean_pct"],
+        "needed_pct": judged["needed_pct"],
         "per_pair": per_pair,
         "hotspots": hotspots,
         "verdict": verdict,
         "reliable": reliable,
-        "agreeing_pairs": agreeing,
+        "agreeing_pairs": judged["agreeing_pairs"],
+        "described": [d for d in (_judged(m) for m in _DESCRIBED_METRICS if m != discriminating_metric)
+                      if d["delta_pct"]],
+        "open_loop": _is_open_loop(all_runs),
+        "load_change_pct": _judged("requests_per_sec")["mean_pct"],
         "by_arm_order": by_order,
-        "baseline": aggregate_runs(baseline_runs)["metrics"],
-        "treatment": aggregate_runs(treatment_runs)["metrics"],
+        "baseline": baseline_agg["metrics"],
+        "treatment": treatment_agg["metrics"],
+        "p99_outliers": {"baseline": baseline_agg["p99_outliers"], "treatment": treatment_agg["p99_outliers"]},
     }
+
+
+def _outlier_lines(outliers: List[Dict[str, Any]], arm: str = "") -> List[str]:
+    return [f"  {arm}repeat {o['repeat']}: P99 {o['p99_ttft_ms']:.0f}ms, {o['off_median_pct']:+.0f}% "
+            "from the median" for o in outliers]
 
 
 def _fmt_stat(s: Optional[Dict[str, Any]]) -> str:
@@ -2257,12 +2364,20 @@ def format_aggregate(agg: Dict[str, Any]) -> str:
                      f"discriminating metric: {agg['discriminating_metric']}")
         lines.append("=" * 72)
         lines.append(f"VERDICT: {agg['verdict']}")
-        lines.append("  ('reliable' = every repeat moved the same direction, n >= 3; "
-                     "no significance test is performed)")
+        lines.append("  (CONSISTENT with 3 or more repeats = all moved the same way, by more than noise does)")
         lines.append(_ttft_sources_line(agg))
         ds = agg["delta_pct"]
         if ds:
             lines.append(f"  {agg['discriminating_metric']} %change: {_fmt_stat(ds)}")
+        if agg["described"]:
+            lines.append("")
+            lines.append("The other main metrics by the same rule. They explain the verdict; don't pick among them:")
+            for d in agg["described"]:
+                lines.append(f"  {d['metric']:14s} {d['verdict']}")
+        lines.append("")
+        lines.append(_LOAD_NOTES[agg["open_loop"]])
+        if agg["load_change_pct"] is not None and not agg["open_loop"]:
+            lines.append(f"  The treatment arm carried {agg['load_change_pct']:+.1f}% requests/s on average.")
         lines.append("")
         lines.append("Per-repeat %change (treatment vs baseline):")
         for p in agg["per_pair"]:
@@ -2287,11 +2402,18 @@ def format_aggregate(agg: Dict[str, Any]) -> str:
                              f"inherits vLLM's warm KV cache unless the compare header says it was reset)")
         if agg["hotspots"]:
             lines.append("")
-            lines.append(f"⚠ HOT-SPOT (affinity-thrash) flagged in {len(agg['hotspots'])} repeat(s):")
+            lines.append(f"⚠ HOT-SPOT? The treatment's P99 is over {_HOTSPOT_P99_FACTOR}x the baseline's in "
+                         f"{len(agg['hotspots'])} repeat(s):")
             for h in agg["hotspots"]:
-                lines.append(f"  repeat {h['repeat']}: treatment P99 {h['treatment_p99_ms']:.0f}ms "
-                             f"≫ baseline {h['baseline_p99_ms']:.0f}ms at "
-                             f"{h['cache_hit_rate_pct']:.0f}% route consistency")
+                gini = h["request_gini"]
+                lines.append(f"  repeat {h['repeat']}: {h['treatment_p99_ms']:.0f}ms vs {h['baseline_p99_ms']:.0f}ms"
+                             + (f"; Gini of the requests per backend {gini:.2f}" if gini is not None else ""))
+        outliers = [line for arm, found in agg["p99_outliers"].items() for line in _outlier_lines(found, arm + " ")]
+        if outliers:
+            lines.append("")
+            lines.append(f"⚠ P99 over {_OUTLIER_PCT:.0f}% from its arm's median. Look at that run, unless both arms "
+                         "moved (each repeat has its own prompts):")
+            lines += outliers
     else:
         lines.append("=" * 72)
         lines.append(f"AGGREGATE over {agg['n_repeats']} repeat(s)")
@@ -2304,11 +2426,8 @@ def format_aggregate(agg: Dict[str, Any]) -> str:
             lines.append(f"  {m:24s} {_fmt_stat(s)}")
         if agg["p99_outliers"]:
             lines.append("")
-            lines.append(f"⚠ P99 OUTLIER in {len(agg['p99_outliers'])} repeat(s) "
-                         f"(> Q3 + {_OUTLIER_IQR_MULT}·IQR):")
-            for o in agg["p99_outliers"]:
-                lines.append(f"  repeat {o['repeat']}: P99 {o['p99_ttft_ms']:.0f}ms "
-                             f"(> {o['threshold']:.0f}ms)")
+            lines.append(f"⚠ P99 OUTLIER in {len(agg['p99_outliers'])} repeat(s) (over {_OUTLIER_PCT:.0f}% off):")
+            lines += _outlier_lines(agg["p99_outliers"])
     return "\n".join(lines)
 
 
@@ -2448,9 +2567,12 @@ def setup_mismatches(manifests: List[Dict[str, Any]]) -> Dict[str, List[Any]]:
     return diffs
 
 
-def warn_on_workload_mismatch(paths: List[str]) -> bool:
+def warn_on_workload_mismatch(paths: List[str], repeats: int = 0) -> bool:
     """Print a loud stderr warning if the runs' workload knobs differ, and a note of
     every other recorded difference (image, vLLM version, routing settings, ...).
+
+    With ``repeats``, the first N paths are one arm of N repeats and the rest the other
+    arm: each repeat may then have its own prefix seed, but both its arms the same one.
 
     Returns True if the workloads differ. Missing manifests (older runs) are
     noted once but never block: the check is advisory.
@@ -2469,6 +2591,10 @@ def warn_on_workload_mismatch(paths: List[str]) -> bool:
         for key, values in other.items():
             print(f"  {key}: " + " | ".join(str(v) for v in values), file=sys.stderr)
     diffs = workload_mismatches(present)
+    if repeats and "prefix_seed" in diffs:
+        arms = [manifests[i:i + repeats] for i in range(0, len(manifests), repeats)]
+        if not any("prefix_seed" in workload_mismatches([m for m in pair if m]) for pair in zip(*arms)):
+            diffs.remove("prefix_seed")
     if not diffs:
         return False
     print("=" * 72, file=sys.stderr)
@@ -2573,7 +2699,7 @@ def cmd_aggregate(args):
     try:
         treatment = [_resolve_run_input(p) for p in args.inputs]
         # Comparability guard: warn if the runs being aggregated differ on workload.
-        warn_on_workload_mismatch(list(args.inputs) + list(args.baseline or []))
+        warn_on_workload_mismatch(list(args.inputs) + list(args.baseline or []), repeats=len(args.inputs))
         if args.baseline:
             baseline = [_resolve_run_input(p) for p in args.baseline]
             if len(baseline) != len(treatment):

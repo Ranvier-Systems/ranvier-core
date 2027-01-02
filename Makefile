@@ -904,14 +904,14 @@ benchmark-single-gpu:
 	echo "Results saved to: $(BENCHMARK_REAL_REPORT_DIR)/$${BENCHMARK_RUN_NAME}_*"; \
 	exit $$LOCUST_EXIT
 
-# Run A/B comparison: prefix-aware vs round-robin routing
+# Run A/B comparison: prefix-aware vs random routing (the server's "round_robin" mode)
 benchmark-comparison:
 	@echo "======================================"
 	@echo "Running Routing Strategy Comparison"
 	@echo "======================================"
 	@echo ""
 	@echo "This will run two benchmarks:"
-	@echo "  1. Round-robin routing (baseline)"
+	@echo "  1. Random routing (baseline; the server calls it round_robin)"
 	@echo "  2. Prefix-aware routing (optimized)"
 	@echo ""
 	@python3 tests/integration/run_benchmark_comparison.py \
@@ -1124,7 +1124,7 @@ help:
 	@echo "  make bench          - Auto-detect GPUs, start vLLM, run benchmark"
 	@echo "  make bench MODEL=meta-llama/Llama-3.1-8B-Instruct"
 	@echo "  make bench GPUS=4 DURATION=10m USERS=20"
-	@echo "  make bench COMPARE=1              - A/B: prefix vs round-robin"
+	@echo "  make bench COMPARE=1              - A/B: prefix vs least-loaded"
 	@echo "  ./scripts/bench.sh --help         - Full options"
 	@echo ""
 	@echo "Real vLLM Backend Benchmark (validates prefix-aware routing value):"
@@ -1132,7 +1132,7 @@ help:
 	@echo "                              Requires: VLLM_ENDPOINT_1, VLLM_ENDPOINT_2"
 	@echo "  make benchmark-real-local - Run with local vLLM (requires 2 GPUs)"
 	@echo "  make benchmark-single-gpu - Sanity check with 1 GPU (no A/B test)"
-	@echo "  make benchmark-comparison - A/B test: prefix vs round-robin routing"
+	@echo "  make benchmark-comparison - A/B test: prefix vs random routing"
 	@echo "  make benchmark-real-up    - Start cluster for interactive testing"
 	@echo "  make benchmark-real-down  - Stop real benchmark cluster"
 	@echo ""

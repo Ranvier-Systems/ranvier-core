@@ -119,5 +119,16 @@ def test_warn_notes_missing_manifests_but_does_not_block(tmp_path, capsys):
     assert "have no manifest.json" in capsys.readouterr().err
 
 
+def test_each_repeat_may_have_its_own_seed_but_both_its_arms_the_same(tmp_path, capsys):
+    def dirs(name, seeds):
+        return [_write_run(tmp_path, f"{name}{i}", _manifest(prefix_seed=s)) for i, s in enumerate(seeds)]
+    prefix, baseline, other = dirs("p", "42 43 44".split()), dirs("b", "42 43 44".split()), dirs("o", "42 44 43".split())
+    assert warn_on_workload_mismatch(prefix + baseline, repeats=3) is False
+    assert warn_on_workload_mismatch(prefix, repeats=3) is False
+    assert "MISMATCH" not in capsys.readouterr().err
+    assert warn_on_workload_mismatch(prefix + other, repeats=3) is True
+    assert warn_on_workload_mismatch([prefix[0], baseline[1]]) is True  # "compare" takes the arms of one pair
+
+
 if __name__ == "__main__":
     sys.exit(__import__("pytest").main([__file__, "-v"]))

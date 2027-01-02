@@ -7,8 +7,9 @@
 # Tracks progress, captures results, and produces a summary report.
 #
 # Usage:
-#   ./scripts/bench-runner.sh                          # Default: --suite rebaseline (x3 repeats)
-#   ./scripts/bench-runner.sh --suite rebaseline       # The citable 4-config matrix, A/B, x3
+#   ./scripts/bench-runner.sh                          # Default: --suite headline (x3 repeats)
+#   ./scripts/bench-runner.sh --suite headline         # The figures to quote: open loop, realistic prompts, x3
+#   ./scripts/bench-runner.sh --suite rebaseline       # Historical: the 4-config matrix of 2026, x3
 #   ./scripts/bench-runner.sh --suite epsilon          # Historical Leg V1: bounded-load epsilon 0.5, x3
 #   ./scripts/bench-runner.sh --suite fitted           # 13B (10u, 20u, 30u) with a prefix set that fits its KV cache, x3
 #   ./scripts/bench-runner.sh --suite low              # Exploratory: 70B, 64-user stress
@@ -51,8 +52,8 @@ ORIGINAL_CMD="$0 $*"
 # State
 RESUME_FROM=0
 DRY_RUN=false
-SUITE="rebaseline"
-REPEAT_SET=false   # true when --repeat was passed; rebaseline/epsilon default to 3
+SUITE="headline"
+REPEAT_SET=false   # true when --repeat was passed; most suites default to 3
 CUSTOM_FILE=""
 STOP_ON_FAILURE=false
 STARTUP_RETRY_SECS=180   # --startup-retry N: re-run once a run that fails within N s (0 = off)
@@ -109,7 +110,7 @@ split_args() {
 }
 
 # Estimate total benchmark seconds for a set of bench.sh args.
-# Accounts for --duration, --compare (2x), --warmup (+70s), and vLLM startup (~300s).
+# Accounts for --duration, --compare (2x), --warmup (+130s per arm), and vLLM startup (~300s).
 estimate_run_seconds() {
     local args="$1"
     local duration="5m"  # bench.sh default
@@ -131,11 +132,11 @@ estimate_run_seconds() {
     local secs
     secs=$(parse_duration "$duration")
 
+    if [[ "$has_warmup" == true ]]; then
+        secs=$((secs + 120 + 10))  # 2m warmup + 10s pause, in each arm
+    fi
     if [[ "$has_compare" == true ]]; then
         secs=$((secs * 2 + 30))  # two benchmarks + 30s pause between
-    fi
-    if [[ "$has_warmup" == true ]]; then
-        secs=$((secs + 60 + 10))  # 1m warmup + 10s pause
     fi
 
     # Add estimated overhead: vLLM startup (~5min) + Ranvier startup (~30s)
@@ -195,7 +196,7 @@ USAGE:
     ./scripts/bench-runner.sh [OPTIONS]
 
 OPTIONS:
-    --suite NAME        Which benchmark suite to run: rebaseline (default), epsilon, fitted, placement, baseline, saturation, kvevents, kvablate, kvreset, kvrepl, low, all, custom
+    --suite NAME        Which benchmark suite to run: headline (default), rebaseline, epsilon, fitted, placement, baseline, saturation, kvevents, kvablate, kvreset, kvrepl, low, all, custom
                           custom - use a custom run file (requires --file)
     --file FILE         Path to custom run file (one bench.sh arg set per line)
     --dry-run           Preview runs without executing
@@ -231,17 +232,43 @@ OPTIONS:
                         Aggregates are written to <output-dir>/aggregates/.
                         For --compare configs, the A/B arm order alternates across
                         repeats (rr-first / prefix-first) to cancel order bias,
-                        unless the config already pins --order.
+                        unless the config already pins --order. Each repeat also gets
+                        its own workload seed (42, 43, ...), the same in both arms;
+                        the historical suites keep seed 42.
     -h, --help          Show this help
 
 BUILT-IN SUITES:
-    rebaseline (4 configs x 2 arms x 3 repeats, ~8h) — the DEFAULT:
+    headline (4 configs x 2 arms x 3 repeats, ~6h15m) — the DEFAULT, and the figures
+      to quote. The validity audit of January 2027 found that the suites below
+      overstate prefix routing (.dev-context/benchmark-validity-audit-2027-01-02.md).
+      This one has an open loop (the same requests at the same times in both arms),
+      a question of its own in every request, popular and rare prefixes (Zipf 1), replies
+      of up to 200 tokens, vLLM's default share of GPU memory, and two real baselines:
+      1. 8B   20 requests/s   vs least_loaded
+      2. 8B   20 requests/s   vs direct (round robin over the backends, no Ranvier)
+      3. 13B   3 requests/s   vs least_loaded, 16 prefixes of 2000..4000 tokens
+      4. 13B   3 requests/s   vs direct, same prefixes
+      Decide before the run: P99 TTFT decides each row, and the verdict line gives it.
+      P50, P95, whole-reply time and KV hit rate describe it. Rows 1 and 2 must never be
+      used to tune a default; they are the check on defaults tuned elsewhere.
+      The rates come from a simulation fitted to the October 2026 runs, so try them first:
+        ./scripts/bench-runner.sh --repeat 1 --skip 2,4      (about 1 hour)
+      If requests started late, or the baseline's P99 is above ~5 s, lower the rate.
+
+    ALL SUITES BELOW ARE HISTORICAL. They keep the workload their results were measured
+    with: nearly every request repeats an earlier one (--question-tokens 0), all prefixes
+    are equally popular, the loop is closed, and the "round-robin" baseline is the
+    server's RANDOM mode (--baseline-mode random), whose P99 is much worse than round
+    robin's. Use them to compare with those results, not for new claims. Only the
+    warm-up differs: 2 minutes at the run's load instead of 1 minute with 2 users.
+
+    rebaseline (4 configs x 2 arms x 3 repeats, ~8h):
       The 2026-07-13 headline matrix, re-run on the fixed tooling (audit
       2026-09-30: routing DB no longer carried across arms, seeded prefix
       pool, exact TTFT percentiles, route consistency + KV hit rate).
       Unflagged, so the prefix arm runs whatever defaults the image ships
       (2.2.0: epsilon 1.0, live in-flight signal, least-loaded placement).
-      Run it after every defaults change; it is the citable README table.
+      It was the citable README table until the headline suite.
       1. 8B  20 users 10m   --compare --warmup
       2. 13B 30 users 30m   --compare --warmup
       3. 13B 20 users 10m   --compare --warmup
@@ -455,7 +482,7 @@ BUILT-IN SUITES:
       Needs an image carrying section 28 Steps 1-6; --resume 4 runs row 18 alone.
 
     all = rebaseline + epsilon + fitted + placement + baseline + saturation + kvevents +
-      kvablate + kvreset + low + kvrepl (every suite; the historical epsilon and placement
+      kvablate + kvreset + low + kvrepl (every suite but headline; the epsilon and placement
       rows included — pass --skip to drop them).
 
     Retired (see .dev-context/benchmark-accuracy-audit-2026-09-30.md):
@@ -474,11 +501,11 @@ BUILT-IN SUITES:
       now identical to fitted on a 2.2.0 image; keep it for re-running the leg
       against an older image or with --miss-placement hash on the rr arm.
 
-    rebaseline, epsilon, fitted, placement, baseline, saturation, kvevents, kvreset and kvrepl default to --repeat 3; pass --repeat 1 for a smoke run.
+    headline, rebaseline, epsilon, fitted, placement, baseline, saturation, kvevents, kvreset and kvrepl default to --repeat 3; pass --repeat 1 for a smoke run.
 
 ADDING NEW RUNS:
     Edit define_runs() in this script. Each run is one line:
-      add_run <suite> "<label>" <bench.sh args...>     # suite: rebaseline | epsilon | fitted | placement | baseline | saturation | kvevents | kvablate | kvreset | kvrepl | low
+      add_run <suite> "<label>" <bench.sh args...>     # suite: headline | rebaseline | epsilon | fitted | placement | baseline | saturation | kvevents | kvablate | kvreset | kvrepl | low
     Use --dry-run to verify numbering after changes.
 
 CUSTOM RUN FILE FORMAT:
@@ -488,7 +515,7 @@ CUSTOM RUN FILE FORMAT:
     --compare --model meta-llama/CodeLlama-13b-Instruct-hf --warmup --duration 10m --users 30 --max-model-len 8192
 
 EXAMPLES:
-    # Preview the default rebaseline suite (12 runs: 4 configs x 3 repeats)
+    # Preview the default headline suite (12 runs: 4 configs x 3 repeats)
     ./scripts/bench-runner.sh --dry-run
 
     # Run the Leg V1 epsilon suite
@@ -568,7 +595,8 @@ done
 # Each run is defined as:  add_run <suite> <label> <bench.sh args...>
 #
 # Suites (not cumulative, except `all`):
-#   rebaseline = the citable 4-config A/B matrix        (--suite rebaseline, all)
+#   headline   = the figures to quote, default          (--suite headline)
+#   rebaseline = the 4-config A/B matrix of 2026        (--suite rebaseline, all)
 #   epsilon    = Leg V1 bounded-load epsilon 0.5 leg    (--suite epsilon, all)
 #   fitted     = 13B with a KV-fitting prefix set         (--suite fitted, all)
 #   placement  = fitted set, --miss-placement least_loaded (--suite placement; historical, default since 2.2.0)
@@ -587,8 +615,15 @@ add_run() {
     shift 2
     local args="$*"
 
+    # The older suites keep the workload and the baseline of their published results.
+    if [[ "$suite" != headline ]]; then
+        args+=" --question-tokens 0"
+        [[ "$args" != *--seed* ]] && args+=" --seed 42"
+        [[ "$args" == *--compare* && "$args" != *--baseline-mode* ]] && args+=" --baseline-mode random"
+    fi
+
     case "$SUITE" in
-        rebaseline|epsilon|fitted|placement|baseline|saturation|kvevents|kvablate|kvreset|kvrepl|low) [[ "$suite" != "$SUITE" ]] && return ;;
+        headline|rebaseline|epsilon|fitted|placement|baseline|saturation|kvevents|kvablate|kvreset|kvrepl|low) [[ "$suite" != "$SUITE" ]] && return ;;
         all)    ;;  # include everything
         *)      return ;;  # custom suite doesn't use add_run
     esac
@@ -600,6 +635,18 @@ add_run() {
 define_runs() {
     RUNS=()
     LABELS=()
+
+    # --- headline: what the audit of January 2027 asked for --------------------
+    local headline_args=(--compare --warmup --duration 10m --prefix-skew 1 --max-tokens 200 --gpu-mem-util 0.90)
+    local m8b=(--model meta-llama/Llama-3.1-8B-Instruct --rate 20)
+    local m13b=(--model meta-llama/CodeLlama-13b-Instruct-hf --max-model-len 8192
+                --num-prefixes 16 --prefix-max-tokens 4000 --rate 3)
+    if [[ "$SUITE" == headline ]]; then
+        add_run headline "8B 20 req/s vs least_loaded" "${headline_args[@]}" "${m8b[@]}" --baseline-mode least_loaded
+        add_run headline "8B 20 req/s vs round robin without Ranvier" "${headline_args[@]}" "${m8b[@]}" --baseline-mode direct
+        add_run headline "13B 3 req/s vs least_loaded, 16 prefixes" "${headline_args[@]}" "${m13b[@]}" --baseline-mode least_loaded
+        add_run headline "13B 3 req/s vs round robin without Ranvier, 16 prefixes" "${headline_args[@]}" "${m13b[@]}" --baseline-mode direct
+    fi
 
     # --- rebaseline: the 2026-07-13 headline matrix on the fixed tooling -----
     # Same four configs, same durations and user counts, so the new numbers are
@@ -847,7 +894,7 @@ define_runs
 # so the post-suite aggregation can gather each config's repeats. See BACKLOG §25.
 # A single run is not a result (review F3): the headline suites default to
 # three repeats so the aggregate can issue a CONSISTENT / MIXED verdict.
-if [[ "$REPEAT_SET" = false && ( "$SUITE" == "rebaseline" || "$SUITE" == "epsilon" || "$SUITE" == "fitted" || "$SUITE" == "placement" || "$SUITE" == "baseline" || "$SUITE" == "saturation" || "$SUITE" == "kvevents" || "$SUITE" == "kvreset" || "$SUITE" == "kvrepl" || "$SUITE" == "all" ) ]]; then
+if [[ "$REPEAT_SET" = false && ( "$SUITE" == "headline" || "$SUITE" == "rebaseline" || "$SUITE" == "epsilon" || "$SUITE" == "fitted" || "$SUITE" == "placement" || "$SUITE" == "baseline" || "$SUITE" == "saturation" || "$SUITE" == "kvevents" || "$SUITE" == "kvreset" || "$SUITE" == "kvrepl" || "$SUITE" == "all" ) ]]; then
     REPEAT=3
     log_info "Suite '$SUITE' defaults to --repeat 3 (pass --repeat 1 for a smoke run)"
 fi
@@ -878,6 +925,9 @@ if [[ "$REPEAT" -gt 1 ]]; then
                     run_args+=" --order prefix-first"
                 fi
             fi
+            # Three repeats of one workload measure the noise of the run. Three workloads
+            # also measure how much the result depends on the prefixes drawn.
+            [[ "$run_args" != *"--seed"* ]] && run_args+=" --seed $((41 + r))"
             RUNS+=("$run_args")
             LABELS+=("${BASE_LABELS[$g]} [rep ${r}/${REPEAT}]")
             GROUP_OF+=("$g")
@@ -1346,7 +1396,7 @@ log_ok "Summary report: $RUNNER_SUMMARY"
 # Repeat aggregation (median/IQR + refuse-to-conclude verdict) — only --repeat > 1
 # -----------------------------------------------------------------------------
 # For each original config, gather the report dirs of its passing repeats, split
-# them into the round-robin (baseline) and prefix (treatment) arms by dir name,
+# them into the baseline and prefix (treatment) arms by dir name,
 # and hand them to results_parser.py aggregate. A/B configs (--compare) produce a
 # paired verdict; single-arm configs get median/IQR. This is what turns N runs
 # into one defensible number instead of a hand-picked best run (BACKLOG §25).
@@ -1374,7 +1424,7 @@ if [[ "$REPEAT" -gt 1 ]]; then
                 # arm patterns below but hold warmup.log, not benchmark.log; passing one to the
                 # aggregator makes it exit before writing anything. They are not results.
                 [[ "$base" == warmup_* || -f "$d/FAILED" ]] && continue
-                if echo "$base" | grep -qE 'round_robin|random|least_loaded|_hash'; then
+                if echo "$base" | grep -qE 'round_robin|random|least_loaded|_hash|_direct'; then
                     RR_DIRS+=("$d")
                 elif echo "$base" | grep -qE 'prefix'; then
                     PREFIX_DIRS+=("$d")
@@ -1389,7 +1439,7 @@ if [[ "$REPEAT" -gt 1 ]]; then
         out_json="${AGG_DIR}/agg_$(printf '%02d' "$g")_${safe}.json"
 
         if [[ ${#PREFIX_DIRS[@]} -ge 2 && ${#RR_DIRS[@]} -ge 2 ]]; then
-            log_info "A/B aggregate: $glabel (${#PREFIX_DIRS[@]} prefix vs ${#RR_DIRS[@]} rr)"
+            log_info "A/B aggregate: $glabel (${#PREFIX_DIRS[@]} prefix vs ${#RR_DIRS[@]} baseline)"
             python3 "$PARSER" aggregate "${PREFIX_DIRS[@]}" --baseline "${RR_DIRS[@]}" \
                 ${MAX_BAD_RATE:+--max-bad-rate "$MAX_BAD_RATE"} \
                 --json "$out_json" || log_warn "aggregate failed for: $glabel"
@@ -1402,7 +1452,7 @@ if [[ "$REPEAT" -gt 1 ]]; then
             python3 "$PARSER" aggregate "${SINGLE_DIRS[@]}" \
                 --json "$out_json" || log_warn "aggregate failed for: $glabel"
         else
-            log_warn "No aggregation for '$glabel': need >=2 passing repeats per arm (prefix=${#PREFIX_DIRS[@]}, rr=${#RR_DIRS[@]}, single=${#SINGLE_DIRS[@]})"
+            log_warn "No aggregation for '$glabel': need >=2 passing repeats per arm (prefix=${#PREFIX_DIRS[@]}, baseline=${#RR_DIRS[@]}, single=${#SINGLE_DIRS[@]})"
         fi
     done
     log_info "Aggregate JSON under: $AGG_DIR"

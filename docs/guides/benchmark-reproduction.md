@@ -65,19 +65,24 @@ locust -f locustfile_real.py \
   --run-time 30m --headless
 ```
 
-### Expected Results (8x A100, 50-prefix workload, July 2026)
+### Results of 2026 (8x A100)
+
+> The baseline in this table is **random** routing, which the server also calls `round_robin`, and nearly
+> every request was a copy of an earlier one. Both make prefix routing look better than it will on real
+> traffic ([audit](../../.dev-context/benchmark-validity-audit-2027-01-02.md)). To get these figures, run the
+> old suites (`bench-runner.sh --suite rebaseline` or `fitted`). For a fair comparison run the default one.
 
 These are the citable figures (median of three `--compare` repeats; see
 [benchmark-results-current.md](../benchmarks/benchmark-results-current.md)). The
 February 2026 numbers quoted in older copies of this guide came from a five-prefix
 workload the project has since deprecated and are not expected results.
 
-| Config | P99 TTFT vs round-robin | Verdict | KV hit rate, RR → prefix |
+| Config | P99 TTFT vs random | Verdict | KV hit rate, random → prefix |
 |--------|-------------------------|---------|--------------------------|
 | CodeLlama-13B, 20 users, fitted 16-prefix set (2026-10-05 defaults) | **−57.5%** median (−60.4, −57.5, −55.2) | consistent improvement, 3/3 | 12–14% → 69–73% |
 | CodeLlama-13B, 10 users, fitted (2.2.0 defaults, 2026-10-06) | **−28.6%** median (−28.6, −34.2, −23.6) | consistent improvement, 3/3 | 16–19% → 76–82% |
 | CodeLlama-13B, 20 users, fitted (2.2.0 defaults, 2026-10-06) | **−56.6%** median (−56.6, −61.5, −55.8) | consistent improvement, 3/3 | 12–15% → 67–72% |
-| CodeLlama-13B, 30 users, 30 min, fitted (2.2.0 defaults, 2026-10-07) | **−42.0%** median (−43.1, −42.0, −34.1), zero timeouts, +15% throughput | consistent improvement, 3/3 | 10–11% → 46–50% |
+| CodeLlama-13B, 30 users, 30 min, fitted (2.2.0 defaults, 2026-10-07) | **−42.0%** median (−43.1, −42.0, −34.1), zero timeouts | consistent improvement, 3/3 | 10–11% → 46–50% |
 | Llama-3.1-8B, 20 users (2.2.0 defaults, 2026-10-06) | **−26.7%** median (−26.7, −17.7, −27.1) | consistent improvement, 3/3 | 72–76% → 93–97% |
 | CodeLlama-13B, 20 users (2.2.0 defaults, 2026-10-06) | **−21.0%** median (−18.4, −27.9, −21.0) | consistent improvement, 3/3 | 6–8% → 23–29% |
 | CodeLlama-13B, 10 users (2.2.0 defaults, 2026-10-06) | **−38.8%** median (−38.8, −46.8, −36.8) | consistent improvement, 3/3 | 6–8% → 26–41% |
@@ -98,19 +103,18 @@ eviction regime) times out in both arms and is directional only.
 
 | Metric | What It Tells You |
 |--------|------------------|
-| **Route consistency** | % of requests that landed on the same backend as the previous request with that prefix. A client-side affinity proxy, ~1/N under round-robin; roughly 3× higher with prefix routing. Logs before 2026-09-30 label this "cache hit rate". |
+| **Route consistency** | % of requests that landed on the same backend as the previous request with that prefix. A client-side affinity proxy, ~1/N under random routing; roughly 3× higher with prefix routing. Logs before 2026-09-30 label this "cache hit rate". |
 | **KV prefix-cache hit rate** | vLLM's own `prefix_cache_hits/queries` counters differenced over the run (token-level). The real cache signal; reported since 2026-09-30 when backends expose it. |
 | **TTFT (Time-To-First-Token)** | Latency until the first SSE chunk. Lower = better. Quote the "raw samples" line, not Locust's approximated table (±50 ms above 1 s). |
-| **P99 TTFT** | Tail latency. −22% (8B) to −58% (13B, fitted set) vs round-robin under the 2026-10-05 defaults; the July 2026 light-load regression and the October 1 13B regression were the previous divert policy. |
-| **Throughput (req/s)** | HTTP requests/sec from the Aggregated row. Before 2026-09-30 this row also counted derived samples and read ~6× high. |
+| **P99 TTFT** | Tail latency. −22% (8B) to −58% (13B, fitted set) vs random routing under the 2026-10-05 defaults, and much less vs a load balancer; the July 2026 light-load regression and the October 1 13B regression were the previous divert policy. |
+| **Requests/s** | HTTP requests/sec from the Aggregated row. Not capacity: with `--rate` you set it yourself, and without it each user waits for a reply, so it only restates the latency. Before 2026-09-30 this row also counted derived samples and read ~6× high. |
 | **Incomplete rate** | Requests that got HTTP 200 but no first token. Compare across arms; a difference here changes how to read P99. |
 
 ### What "Good" Looks Like
 
-- **Saturated fleet (queue-bound):** P99 TTFT 9–13% lower than round-robin, every repeat agreeing; route consistency ~3× higher.
-- **Moderately loaded fleet:** no reliable P99 effect; route consistency still ~3× higher.
-- **Idle fleet:** P99 TTFT worse than round-robin and more incompletes; prefix affinity concentrates load the GPUs did not need relieved.
-- **Any load:** the aggregate's verdict line says "CONSISTENT" only when every repeat moved the same way with at least three repeats; treat "MIXED" or "NO RELIABLE EFFECT" as exactly that.
+- **Against `least_loaded`, caches that can hold the prefixes:** P50 TTFT well below the baseline, P99 a little lower or the same, route consistency and KV hit rate about 3× higher.
+- **Caches that can't hold them:** P50 a little lower, P99 the same or worse.
+- **Any load:** quote the aggregate's verdict line. "CONSISTENT" with at least three repeats means that all moved the same way, by more than noise does. Treat "MIXED" and "NO RELIABLE EFFECT" as exactly that.
 
 ### Detailed Results
 
