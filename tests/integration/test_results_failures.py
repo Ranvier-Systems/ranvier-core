@@ -125,6 +125,37 @@ def test_large_changes_keep_their_direction():
     assert format_change(0.1, 20.0, lower_is_better=False) == "+19.90 (>+1000%) BETTER"
 
 
+def test_small_changes_of_one_pair_are_noise():
+    # Two runs of the same arm differ by this much.
+    a = BenchmarkResults(p50_ttft_ms=100.0, p99_ttft_ms=1000.0, requests_per_sec=10.0, e2e_mean_ms=1000.0)
+    b = BenchmarkResults(p50_ttft_ms=90.0, p99_ttft_ms=900.0, requests_per_sec=10.7, e2e_mean_ms=995.0)
+    rows = {line[:25].strip(): line for line in compare_results(a, b).splitlines()}
+    assert rows["P50 TTFT (ms)"].endswith("(-10.0%) BETTER")
+    assert rows["P99 TTFT (ms)"].endswith("(-10.0%) within noise")
+    assert rows["Whole Reply, mean (ms)"].endswith("(-0.5%) SAME")
+    assert rows["Requests/sec"].endswith("(+7.0%)")  # more requests is neither better nor worse
+
+
+def test_the_client_figures_of_2027_are_read(tmp_path):
+    new = {"ttft_mean_ms": 250.0, "ttft_large_prefix_p50_ms": 300.0, "e2e_mean_ms": 4000.0, "e2e_p99_ms": 9000.0,
+           "offered_rate_rps": 20.0, "late_starts": 7, "killed_in_flight": 3}
+    r = _resolve_run_input(_arm(tmp_path, "new", new))
+    assert {key: getattr(r, key) for key in new} == new
+    text = compare_results(r, r)
+    assert "3 still running at the end, 7 started late" in text and "Open loop" in text
+    old = _resolve_run_input(_arm(tmp_path, "old"))
+    assert old.e2e_mean_ms is None and "Closed loop" in compare_results(old, old)
+
+
+def test_arms_are_named_by_what_they_do():
+    random_arm = BenchmarkResults(benchmark_mode="round_robin", server_requests_total=10, server_requests_failed=0)
+    direct = BenchmarkResults(benchmark_mode="direct", server_requests_total=0, server_requests_failed=0)
+    prefix = BenchmarkResults(benchmark_mode="prefix")
+    assert "COMPARISON: Random vs Prefix-Aware" in compare_results(random_arm, prefix)
+    text = compare_results(direct, prefix)
+    assert "COMPARISON: Round-Robin without Ranvier vs Prefix-Aware" in text and "Ranvier counted" not in text
+
+
 # ---------------------------------------------------------------------------
 # Buckets
 # ---------------------------------------------------------------------------
@@ -145,6 +176,13 @@ def test_fast_cache_hits_are_compared():
 def test_impossible_or_thin_values_are_shown_with_the_reason():
     assert "4.0" in _bucket_row(4.0) and "not a model's answer" in _bucket_row(4.0)
     assert "under 10 samples" in _bucket_row(40.0, count=3)
+
+
+def test_a_p99_needs_a_thousand_samples():
+    def row(count):
+        r = BenchmarkResults(ttft_large_total_count=5000, ttft_large_hit_count=count, ttft_large_hit_p99_ms=900.0)
+        return next(l for l in compare_results(r, r).splitlines() if l.startswith("  consistent P99"))
+    assert row(999).endswith("under 1000 samples") and row(1000).endswith("SAME")
 
 
 # ---------------------------------------------------------------------------

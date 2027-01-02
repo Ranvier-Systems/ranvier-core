@@ -45,8 +45,7 @@ DEFAULT_VLLM_PORT_START=8000
 DEFAULT_PROMPT_DIST="stress"
 DEFAULT_PREFIX_RATIO="0.9"
 DEFAULT_OUTPUT_DIR="benchmark-reports"
-DEFAULT_WARMUP_DURATION="1m"
-DEFAULT_WARMUP_USERS="2"
+DEFAULT_WARMUP_DURATION="2m"  # at the run's own load: 2 users for 1m left most prefixes cold
 DEFAULT_STOP_TIMEOUT="90"
 DEFAULT_MAX_TOKENS="100"
 DEFAULT_VLLM_VERSION="0.15.1"
@@ -244,7 +243,14 @@ BENCHMARK OPTIONS:
     --gpus N            Number of GPUs to use (default: auto-detect)
     --duration TIME     Duration per benchmark run (default: 5m). Note: with --compare
                         this is applied to EACH benchmark, doubling total runtime.
-    --users N           Concurrent users (default: 10)
+    --users N           Concurrent users (default: 10; with --rate, the limit on requests
+                        in flight, default 20 seconds' worth of requests, at least 50)
+    --rate R            Open loop: start R requests per second at random times, however
+                        slow the replies are, the same times in both arms. Use this to
+                        compare latencies. Without it the users wait for their replies
+                        (closed loop), so a faster arm gets more requests, and requests/s
+                        only restates the latency. An arm where over 1% of the requests
+                        start late, because all users are busy, gives no reliable verdict.
     --spawn-rate N      Users spawned per second (default: 2)
     --prompt-dist DIST  Prompt distribution: short|medium|long|mixed|stress|churn (default: stress)
                         "churn" rotates the active prefix working set over a large
@@ -266,33 +272,48 @@ BENCHMARK OPTIONS:
                         the locustfile's). Sets NUM_LARGE_PREFIXES for warm-up and both
                         arms; with --prefix-max-tokens it sizes the hot working set, so a
                         13B fleet (~11.6k KV tokens/backend) can be given a set that fits.
-    --pacing S          Open-loop load: every user starts a request every S seconds
-                        regardless of latency, so both arms carry the same offered load
-                        (users / S req/s). Default is the locustfile's closed-loop think
-                        time (0.5-2 s), under which the faster arm carries 5-7% more
-                        traffic — a tail confound once the fleet is queue-bound. Pick S
-                        above the slowest request (e.g. 20 users, --pacing 4.3 ≈ the
-                        4.65 req/s round-robin reached closed-loop at 13B/20u).
+    --question-tokens N Average size of the text after a shared prefix that no other
+                        request has (default: 300). 0 repeats the same questions, as all
+                        runs before 2027 did: nearly every request was then a copy of an
+                        earlier one, and a cache hit left nothing to compute.
+    --prefix-skew S     Zipf exponent of the prefixes' popularity: 0 = all equal (default),
+                        1 = the n-th most popular gets 1/n of the first one's requests.
+                        Equal popularity is the worst case for the baseline's cache.
+    --seed N            Workload seed: prefixes, questions and --rate's start times
+                        (default: 42). bench-runner.sh gives every repeat its own.
+    --ranvier-nodes N   How many of the 3 Ranvier nodes get requests (default: 3). A node
+                        sees only its own requests in flight, so 3 nodes at a low rate
+                        balance load worse than 1.
+    --pacing S          Every user starts a request every S seconds, as long as the reply
+                        took less than that (users / S requests/s). --rate is the better
+                        choice: its requests come at random times and never wait.
     --cache-residency-threshold F
                         Cache-residency downgrade threshold (#527). ART hits whose
                         backend reports residency < F are diverted. 0.0 disables
                         residency routing entirely; server default is 0.2. This is
                         the toggle for residency on/off A/B benchmarks (see
                         scripts/bench-residency-ab.sh).
-    --compare           Run A/B comparison (prefix vs round-robin). Restarts Ranvier
+    --compare           Run A/B comparison (prefix vs --baseline-mode). Restarts Ranvier
                         with the correct routing mode for each run and resets Prometheus
                         histograms. Total runtime is ~2x duration + ~90s (restarts).
     --order ORD         A/B arm order for --compare: rr-first (default) or prefix-first.
                         A fixed order lets thermal drift / cache carry-over always
                         favor one side; bench-runner alternates this across --repeat
-                        runs. Comparison always treats round-robin as the baseline.
-    --baseline-mode M   Routing mode of the --compare baseline arm: round_robin (default;
-                        an alias of the server's uniform random mode), random, hash, or
-                        least_loaded (lowest live in-flight count, no affinity: the
-                        strongest no-affinity baseline, so prefix-vs-least_loaded
-                        isolates what affinity adds over load balancing). The arm's
-                        report dir, manifest, Locust BENCHMARK_MODE and the compare
-                        header all follow the mode.
+                        runs. "rr" stands for the baseline arm, whatever its mode.
+    --baseline-mode M   The --compare baseline arm:
+                          least_loaded  (default) the backend with the fewest requests in
+                                        flight from that node. Prefix routing against this
+                                        arm is what affinity adds over load balancing.
+                          direct        no Ranvier: the client sends each request to the
+                                        next vLLM backend in turn. This is real round
+                                        robin, and includes what Ranvier itself costs.
+                          random        a random backend (what a Kubernetes Service does).
+                                        Random queues collide, so its P99 is much worse
+                                        than round robin's.
+                          hash          consistent hash of the prefix, no learned routes
+                          round_robin   the server's other name for random, NOT round robin.
+                                        All results before 2027 that say "round-robin" are
+                                        random.
     --no-kv-reset       Do not POST /reset_prefix_cache to every vLLM backend before
                         each --compare arm. By default the cache is reset so the arm
                         that runs second does not inherit the first arm's warm KV
@@ -346,9 +367,9 @@ BENCHMARK OPTIONS:
                         host's Hugging Face cache (where vLLM loaded it). Without either,
                         Ranvier uses the bundled GPT-2 tokenizer, which matches no
                         production model; --kv-events then warns in the log and header.
-    --warmup            Run a short warm-up before the main benchmark (adds ~1m 10s).
+    --warmup            Run a short warm-up before the main benchmark (adds ~2m 10s).
                         With --compare, warm-up runs PER ARM after each mode restart so
-                        both arms are identically primed.
+                        both arms are identically primed. It lasts 2m at the run's load.
     --output-dir DIR    Custom output directory (default: benchmark-reports)
     --client-tokenize   Tokenize on client (locust) instead of Ranvier server
     --multi-depth       Enable multi-depth route storage (Option C). Stores routes at
@@ -432,7 +453,8 @@ OTHER OPTIONS:
     --cpuset RANGE      Pin Ranvier nodes to specific CPU cores. Uses numactl to
                         auto-detect NUMA-local cores by default. Override with a
                         comma-separated list of 3 ranges: "0-7,8-15,16-23".
-                        Set to "off" to disable CPU pinning entirely.
+                        "off" skips the auto-detection and keeps the compose file's
+                        0-7, 8-15 and 16-23.
     --debug             Build with debug symbols (CMAKE_BUILD_TYPE=Debug)
     -h, --help          Show this help message
 
@@ -450,7 +472,7 @@ EXAMPLES:
     # Use only 4 of 8 GPUs
     ./scripts/bench.sh --gpus 4
 
-    # A/B comparison test (prefix vs round-robin)
+    # A/B comparison test (prefix vs least-loaded)
     ./scripts/bench.sh --compare --duration 10m
 
     # With warm-up run before main benchmark
@@ -553,18 +575,20 @@ preflight_check() {
 MODEL="$DEFAULT_MODEL"
 GPUS=""
 DURATION="$DEFAULT_DURATION"
-USERS="$DEFAULT_USERS"
-SPAWN_RATE="$DEFAULT_SPAWN_RATE"
+USERS=""                    # default depends on --rate
+SPAWN_RATE=""               # default depends on --rate
+OPEN_RATE=""                     # --rate: open loop, requests per second
+RANVIER_NODES_USED=3        # --ranvier-nodes
 PROMPT_DIST="$DEFAULT_PROMPT_DIST"
 PREFIX_RATIO="$DEFAULT_PREFIX_RATIO"
 PREFIX_MAX_TOKENS=""
-PACING_S=""                 # --pacing: open-loop seconds between a user's request starts
+PACING_S=""                 # --pacing: seconds between a user's request starts
 NUM_PREFIXES_FLAG=""        # --num-prefixes: exported as NUM_LARGE_PREFIXES after parsing
 OUTPUT_DIR="$DEFAULT_OUTPUT_DIR"
 COMPARE=false
 ORDER="rr-first"   # --order: arm order in --compare (rr-first | prefix-first)
 KV_RESET=true      # --no-kv-reset: keep vLLM's KV cache across the arm switch
-BASELINE_MODE="round_robin"  # --baseline-mode: routing mode of the --compare baseline arm
+BASELINE_MODE="least_loaded" # --baseline-mode: routing mode of the --compare baseline arm
 KV_EVENTS=false              # --kv-events: vLLM publishes KV-cache events over ZMQ; Ranvier subscribes (native residency)
 KV_EVENTS_PORT_START=5557    # --kv-events-port-start: publisher port of vLLM instance 0 (instance i: +i)
 KV_EVENTS_REPLAY_OFFSET=100  # replay ROUTER socket of each instance = its publisher port + 100
@@ -619,6 +643,11 @@ while [[ $# -gt 0 ]]; do
         --prefix-ratio)   PREFIX_RATIO="$2"; shift 2 ;;
         --prefix-max-tokens) PREFIX_MAX_TOKENS="$2"; shift 2 ;;
         --pacing)         PACING_S="$2"; shift 2 ;;
+        --rate)           OPEN_RATE="$2"; shift 2 ;;
+        --question-tokens) export QUESTION_TOKENS="$2"; shift 2 ;;
+        --prefix-skew)    export PREFIX_SKEW="$2"; shift 2 ;;
+        --seed)           export PREFIX_SEED="$2"; shift 2 ;;
+        --ranvier-nodes)  RANVIER_NODES_USED="$2"; shift 2 ;;
         --num-prefixes)   NUM_PREFIXES_FLAG="$2"; shift 2 ;;
         --output-dir)     OUTPUT_DIR="$2"; shift 2 ;;
         --compare)        COMPARE=true; shift ;;
@@ -693,14 +722,15 @@ fi
 
 # Validate --baseline-mode (only meaningful with --compare; harmless otherwise).
 case "$BASELINE_MODE" in
-    round_robin|random|hash|least_loaded) ;;
+    round_robin|random|hash|least_loaded|direct) ;;
     *)
-        log_error "--baseline-mode must be round_robin, random, hash or least_loaded (got: $BASELINE_MODE)"
+        log_error "--baseline-mode must be least_loaded, direct, random, hash or round_robin (got: $BASELINE_MODE)"
         exit 1 ;;
 esac
 # Human label for the baseline arm, used in logs and the compare header.
 case "$BASELINE_MODE" in
-    round_robin|random) BASELINE_LABEL="Round-Robin" ;;
+    round_robin|random) BASELINE_LABEL="Random" ;;
+    direct)             BASELINE_LABEL="Round-Robin without Ranvier" ;;
     hash)               BASELINE_LABEL="Consistent-Hash" ;;
     least_loaded)       BASELINE_LABEL="Least-Loaded" ;;
 esac
@@ -739,6 +769,11 @@ need_number --stop-timeout "$STOP_TIMEOUT" "$INT_RE" "a number of seconds"
 need_number --prefix-max-tokens "$PREFIX_MAX_TOKENS" "$POSITIVE_RE" "a positive integer"
 need_number --prefix-ratio "$PREFIX_RATIO" "0([.][0-9]+)?|[.][0-9]+|1([.]0+)?" "between 0 and 1"
 need_number --pacing "$PACING_S" "$DECIMAL_RE" "a number of seconds"
+need_number --rate "$OPEN_RATE" "$DECIMAL_RE" "a number of requests per second"
+need_number --question-tokens "${QUESTION_TOKENS:-}" "$INT_RE" "a number of tokens"
+need_number --prefix-skew "${PREFIX_SKEW:-}" "$DECIMAL_RE" "a number"
+need_number --seed "${PREFIX_SEED:-}" "$INT_RE" "an integer"
+need_number --ranvier-nodes "$RANVIER_NODES_USED" "[1-3]" "1, 2 or 3"
 need_number --max-bad-rate "$MAX_BAD_RATE" "$DECIMAL_RE" "a percentage"
 need_number --gpu-mem-util "$GPU_MEM_UTIL" "0?[.][0-9]+|1([.]0+)?" "between 0 and 1"
 need_number --bounded-load-epsilon "$BOUNDED_LOAD_EPSILON" "$DECIMAL_RE" "a number"
@@ -748,6 +783,23 @@ need_number --cache-residency-threshold "$CACHE_RESIDENCY_THRESHOLD" "$DECIMAL_R
 need_number --compression-ratio "$COMPRESSION_RATIO" "$DECIMAL_RE" "a number"
 need_number --kv-events-depth "$KV_EVENTS_DEPTH" "$INT_RE" "an integer"
 need_number --replication "$REPLICATION" "[0-9]|[1-5][0-9]|6[0-4]" "an integer from 0 to 64"
+
+[[ "$OPEN_RATE" =~ ^[0.]*$ ]] && OPEN_RATE=""   # 0 = no open loop
+if [[ -n "$OPEN_RATE" && ( "${PACING_S:-0}" =~ [1-9] || "$PROMPT_SAMPLING_FLAG" == "replay" ) ]]; then
+    log_error "--rate can't be combined with --pacing or --prompt-sampling replay"
+    exit 1
+fi
+if [[ -n "$OPEN_RATE" ]]; then
+    # Requests in flight are rate x reply time; the users must never be what limits them.
+    : "${USERS:=$(awk -v r="$OPEN_RATE" 'BEGIN { n = int(20 * r + 0.999); print (n < 50 ? 50 : n) }')}"
+    : "${SPAWN_RATE:=$USERS}"
+fi
+: "${USERS:=$DEFAULT_USERS}"
+: "${SPAWN_RATE:=$DEFAULT_SPAWN_RATE}"
+
+# The load in words, for the banner and the log
+LOAD_DESC="$USERS users"
+[[ -n "$OPEN_RATE" ]] && LOAD_DESC="$OPEN_RATE requests/s, at most $USERS at once"
 
 if [[ "$SETUP_ONLY" != true ]]; then
     for given in "--prompt-file:$PROMPT_FILE" "--tokenizer:$TOKENIZER"; do
@@ -1276,7 +1328,7 @@ if [[ "$SETUP_ONLY" = true ]]; then
     echo "  3. Or run with warm-up:"
     echo "     ./scripts/bench.sh --warmup --duration 10m --users 30"
     echo ""
-    echo "  4. For A/B comparison (prefix vs round-robin):"
+    echo "  4. For A/B comparison (prefix vs least-loaded):"
     echo "     ./scripts/bench.sh --compare --duration 10m"
     echo ""
     exit 0
@@ -1332,7 +1384,7 @@ if [[ "$DRY_RUN" = true ]]; then
     echo "  Backends:        $NUM_BACKENDS"
     echo "  GPU Mem Util:    $GPU_MEM_UTIL"
     echo "  Duration:        $DURATION (per benchmark)"
-    echo "  Users:           $USERS"
+    echo "  Load:            $LOAD_DESC"
     echo "  Spawn Rate:      $SPAWN_RATE/s"
     echo "  Prompt Dist:     $PROMPT_DIST"
     if [[ -n "$PROMPT_FILE" ]]; then
@@ -1404,14 +1456,14 @@ if [[ "$DRY_RUN" = true ]]; then
     fi
     log_info "Would start Ranvier cluster (3 nodes)"
     if [[ "$WARMUP" = true ]]; then
-        log_info "Would run warm-up ($DEFAULT_WARMUP_DURATION, $DEFAULT_WARMUP_USERS users)"
+        log_info "Would run warm-up ($DEFAULT_WARMUP_DURATION, $LOAD_DESC)"
     fi
     if [[ "$COMPARE" = true ]]; then
-        log_info "Would run benchmark 1: ${BASELINE_LABEL} baseline, mode ${BASELINE_MODE} ($DURATION, $USERS users)"
+        log_info "Would run benchmark 1: ${BASELINE_LABEL} baseline, mode ${BASELINE_MODE} ($DURATION, $LOAD_DESC)"
         log_info "Would pause 30s between benchmarks"
-        log_info "Would run benchmark 2: Prefix-Aware ($DURATION, $USERS users)"
+        log_info "Would run benchmark 2: Prefix-Aware ($DURATION, $LOAD_DESC)"
     else
-        log_info "Would run Locust benchmark ($DURATION, $USERS users)"
+        log_info "Would run Locust benchmark ($DURATION, $LOAD_DESC)"
     fi
     exit 0
 fi
@@ -1879,7 +1931,7 @@ done
 # honored too (see the export above).
 # KV-cache regime. Prefix routing can only pay off when the hot prefix set does
 # not fit in one backend's KV cache but does fit when split across backends;
-# below that, round-robin already hits, and above it every backend thrashes
+# below that, the baseline already hits, and above it every backend thrashes
 # whatever the router does. Record both sides so each run states its regime.
 # vLLM prints its capacity at startup: V1 "GPU KV cache size: N tokens",
 # V0 "# GPU blocks: N" (16-token blocks). External/--skip-vllm backends: unknown.
@@ -1946,7 +1998,7 @@ if [[ -n "$KV_CACHE_TOKENS_MIN" ]]; then
     if [[ "$_WS_PER_BACKEND" -gt "$KV_CACHE_TOKENS_MIN" ]]; then
         log_warn "KV regime: even split ${NUM_BACKENDS} ways (~${_WS_PER_BACKEND} tokens/backend) the hot set exceeds a backend's KV cache (${KV_CACHE_TOKENS_MIN}). Every backend evicts regardless of routing; P99 here measures eviction, not affinity."
     elif [[ "$PREFIX_WORKING_SET_TOKENS" -le "$KV_CACHE_TOKENS_MIN" ]]; then
-        log_warn "KV regime: the whole hot set (~${PREFIX_WORKING_SET_TOKENS}) fits in ONE backend's KV cache (${KV_CACHE_TOKENS_MIN}). Round-robin will also hit once warm; affinity has little to gain."
+        log_warn "KV regime: the whole hot set (~${PREFIX_WORKING_SET_TOKENS}) fits in ONE backend's KV cache (${KV_CACHE_TOKENS_MIN}). The baseline will also hit once warm; affinity has little to gain."
     else
         log_ok "KV regime: hot set fits when split across backends but not in one — the regime where affinity can pay."
     fi
@@ -1975,8 +2027,7 @@ CORES_PER_NODE=8
 TOTAL_CORES_NEEDED=$((CORES_PER_NODE * 3))
 
 if [[ "$CPUSET_OVERRIDE" == "off" ]]; then
-    log_info "CPU pinning disabled (--cpuset off)"
-    # Unset so docker-compose falls back to no restriction
+    log_info "CPU pinning: the compose file's default ranges 0-7, 8-15, 16-23 (--cpuset off)"
     unset RANVIER_CPUSET_1 RANVIER_CPUSET_2 RANVIER_CPUSET_3
 elif [[ -n "$CPUSET_OVERRIDE" ]]; then
     # Manual override, split and checked with the other arguments
@@ -2032,7 +2083,7 @@ _json_escape() { printf '%s' "${1:-}" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
 write_manifest() {
     local dir="$1"
-    local mode="$2"   # routing arm for this dir (prefix / round_robin / random)
+    local mode="$2"   # routing arm for this dir (prefix / least_loaded / direct / ...)
     [[ -z "$dir" || ! -d "$dir" ]] && return 0
 
     local commit host ts client_tok
@@ -2116,6 +2167,10 @@ write_manifest() {
         printf '    "prefix_seed": "%s",\n' "$(_json_escape "${PREFIX_SEED:-42}")"
         printf '    "max_output_tokens": "%s",\n' "$(_json_escape "${MAX_TOKENS:-}")"
         printf '    "pacing_s": "%s",\n' "$(_json_escape "${PACING_S:-0}")"
+        printf '    "rate_rps": "%s",\n' "$(_json_escape "${OPEN_RATE:-0}")"
+        printf '    "question_tokens": "%s",\n' "$(_json_escape "${QUESTION_TOKENS:-300}")"
+        printf '    "prefix_skew": "%s",\n' "$(_json_escape "${PREFIX_SKEW:-0}")"
+        printf '    "ranvier_nodes": "%s",\n' "$RANVIER_NODES_USED"
         printf '    "prefix_min_tokens": "%s",\n' "$(_json_escape "${LARGE_PREFIX_MIN_TOKENS:-2000}")"
         printf '    "prefix_max_tokens": "%s",\n' "$(_json_escape "${LARGE_PREFIX_MAX_TOKENS:-8000}")"
         printf '    "prompt_file": "%s",\n' "$(_json_escape "${PROMPT_FILE:+$(basename "$PROMPT_FILE") sha256:$PROMPT_FILE_SHA}")"
@@ -2160,6 +2215,8 @@ build_locust_env() {
         -e "MAX_OUTPUT_TOKENS=$MAX_TOKENS"
         -e "MAX_BAD_REQUEST_RATE_PCT=$MAX_BAD_RATE"
         -e "BENCH_PACING_S=${PACING_S:-0}"
+        -e "BENCH_RATE=${OPEN_RATE:-0}"
+        -e "NUM_RANVIER_NODES=$RANVIER_NODES_USED"
         -e "SIMULATE_AGENTS=$PRIORITY_QUEUE"
         "${BACKEND_ARGS[@]}"
         "${KV_EVENTS_ARGS[@]}"
@@ -2169,7 +2226,7 @@ build_locust_env() {
         LOCUST_ENV+=(-v "$PROMPT_FILE:/mnt/locust/prompts/custom_prompts.jsonl:ro"
                      -e "PROMPT_FILE=/mnt/locust/prompts/custom_prompts.jsonl")
     fi
-    for name in PROMPT_SAMPLING NUM_LARGE_PREFIXES PREFIX_SEED LARGE_PREFIX_MIN_TOKENS \
+    for name in PROMPT_SAMPLING NUM_LARGE_PREFIXES PREFIX_SEED PREFIX_SKEW QUESTION_TOKENS LARGE_PREFIX_MIN_TOKENS \
                 LARGE_PREFIX_MAX_TOKENS CHURN_PREFIX_UNIVERSE CHURN_ACTIVE_PREFIXES \
                 CHURN_ROTATION_SECONDS CHURN_ROTATION_STEP CHURN_SEED P99_LATENCY_THRESHOLD_MS; do
         [[ -n "${!name:-}" ]] && LOCUST_ENV+=(-e "$name=${!name}")
@@ -2203,6 +2260,8 @@ with open(sys.argv[1], errors="replace") as log:
         if "BENCHMARK_STATS_JSON:" in line:
             stats = json.loads(line.split("BENCHMARK_STATS_JSON:", 1)[1])
 failed, incomplete, total = (stats[k] for k in ("failed_requests", "incomplete_requests", "total_requests"))
+killed = stats.get("killed_in_flight") or 0  # still without an answer when the run ended; not in the total
+incomplete, total = incomplete + killed, total + killed
 print(f"{100.0 * (failed + incomplete) / total if total else 100.0:.2f} {failed} {incomplete} {total}")
 PY
 }
@@ -2246,7 +2305,7 @@ run_benchmark() {
         else
             echo "  Duration:     $DURATION"
         fi
-        echo "  Users:        $USERS"
+        echo "  Load:         $LOAD_DESC"
         echo "  Routing:      $ROUTING_MODE"
         echo "  Prompt Dist:  $PROMPT_DIST"
         echo "  Git Commit:   $(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
@@ -2468,16 +2527,13 @@ run_warmup() {
     local WARMUP_MODE="${1:-prefix}"
     log_header "Warm-up Run (${WARMUP_MODE})"
     log_info "Running short warm-up to prime KV caches and model weights..."
-    log_info "Duration: $DEFAULT_WARMUP_DURATION, Users: $DEFAULT_WARMUP_USERS"
+    log_info "Duration: $DEFAULT_WARMUP_DURATION, $LOAD_DESC"
     echo ""
 
     # Save original values
     local ORIG_DURATION="$DURATION"
-    local ORIG_USERS="$USERS"
 
-    # Run warm-up with reduced params
     DURATION="$DEFAULT_WARMUP_DURATION"
-    USERS="$DEFAULT_WARMUP_USERS"
 
     # Create warmup directory (mode-tagged so per-arm warm-ups don't collide)
     WARMUP_DIR="${OUTPUT_DIR}/warmup_${WARMUP_MODE}_$(date +%Y%m%d_%H%M%S)"
@@ -2515,7 +2571,6 @@ run_warmup() {
 
     # Restore original values
     DURATION="$ORIG_DURATION"
-    USERS="$ORIG_USERS"
 }
 
 # -----------------------------------------------------------------------------
@@ -2548,8 +2603,8 @@ restart_ranvier_with_mode() {
         reset_vllm_prefix_cache "$MODE"
     fi
 
-    # Restart with the desired routing mode
-    export RANVIER_ROUTING_MODE="$MODE"
+    # Restart with the desired routing mode. In a "direct" arm the nodes get no requests.
+    export RANVIER_ROUTING_MODE="${MODE/#direct/random}"
     local UP_OK=false attempt
     for attempt in 1 2 3; do
         if out=$($DOCKER_COMPOSE -f docker-compose.benchmark-real.yml -p ranvier-benchmark-real \

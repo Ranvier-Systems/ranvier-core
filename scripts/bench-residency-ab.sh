@@ -118,7 +118,7 @@ OPTIONS:
     --with-load-aware      Keep load-aware routing ON in both legs (production-
                            shaped net effect). Default is --no-load-aware in both
                            legs so the delta isolates residency routing.
-    --with-rr-baseline     Run each leg with --compare (adds a round-robin
+    --with-rr-baseline     Run each leg with --compare (adds a least-loaded
                            baseline per leg; ~2x total runtime). Anchors the A/B
                            against environmental drift.
     --max-model-len N      vLLM max sequence length (default: 8192 — covers the

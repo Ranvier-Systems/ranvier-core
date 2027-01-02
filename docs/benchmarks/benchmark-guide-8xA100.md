@@ -10,11 +10,18 @@ single-file guide (~2,500 lines, ~60% dated lab notebook) was split on 2026-07-0
 |------------|------|
 | Run a benchmark — setup, knobs, warm-up, A/B scenarios, validation, monitoring, export | **[benchmark-methodology.md](benchmark-methodology.md)** |
 | See results valid on the **current** defaults | **[benchmark-results-current.md](benchmark-results-current.md)** |
-| Run the 50-prefix re-baseline campaign (matrix done; threshold leg pending) | **[benchmark-rebaseline-campaign.md](benchmark-rebaseline-campaign.md)** |
+| See how the 50-prefix re-baseline campaign of 2026 was run | **[benchmark-rebaseline-campaign.md](benchmark-rebaseline-campaign.md)** |
 | Read the dated per-instance runs, invalidated sections, and re-run plans (append-only) | **[history/benchmark-history-8xA100.md](history/benchmark-history-8xA100.md)** |
 | Understand how to read TTFT / cache-hit numbers honestly | [interpreting-benchmark-numbers.md](interpreting-benchmark-numbers.md) |
 
 ## TL;DR (read this before quoting any number)
+
+> **They overstate what prefix routing gains on real traffic** (found in January 2027). Wherever this page
+> says "round-robin", read **random**: that is what the server's `round_robin` mode does, and random queues
+> collide, so most of the P99 gain over it is load balancing. Nearly every request was a copy of an earlier
+> one, all prefixes were equally popular, and the throughput gains only restate the latency. The rows against
+> `least_loaded` are the fairest ones.
+> [What was found, and what changed](../../.dev-context/benchmark-validity-audit-2027-01-02.md).
 
 **Current headline (2026-10-05 routing defaults, 8×A100, 3 nodes):** CodeLlama-13B at 20 users
 on the fitted 16-prefix set, **P99 TTFT −57.5% median vs round-robin** (−60.4, −57.5, −55.2;

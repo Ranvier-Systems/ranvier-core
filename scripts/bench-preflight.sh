@@ -7,15 +7,15 @@
 # done any work: shell/python syntax, the parser unit tests, the compose file,
 # the Locust image (does it build, does every module import inside it), the
 # host toolchain, and a dry run of the suite you are about to launch. With
-# --smoke it then runs ONE short A/B (1 minute per arm, 2 users, 2 repeats)
+# --smoke it then runs ONE short A/B (1 minute per arm, 2 requests/s, 2 repeats)
 # through the real pipeline — vLLM start, per-arm Ranvier restart, warm-up,
 # metrics snapshots, manifests, arm-validity checks, repeat aggregation — and
 # verifies the artefacts that the campaign's conclusions will be read from.
 #
 # Usage:
 #   ./scripts/bench-preflight.sh                       # static + container checks (~2 min)
-#   ./scripts/bench-preflight.sh --suite epsilon       # dry-run that suite instead of rebaseline
-#   ./scripts/bench-preflight.sh --smoke               # + 1-minute A/B x2 on the 8B model (~15-25 min, needs GPUs)
+#   ./scripts/bench-preflight.sh --suite epsilon       # dry-run that suite instead of headline
+#   ./scripts/bench-preflight.sh --smoke               # + 1-minute A/B x2 on the 8B model (~20-30 min, needs GPUs)
 #   ./scripts/bench-preflight.sh --smoke --model meta-llama/CodeLlama-13b-Instruct-hf
 #
 # Exit 0 only when every check passed. Read the FAIL lines; each names the
@@ -28,7 +28,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-SUITE="rebaseline"
+SUITE="headline"
 SMOKE=false
 SMOKE_MODEL="meta-llama/Llama-3.1-8B-Instruct"
 SMOKE_OUT="benchmark-reports/preflight-smoke"
@@ -68,7 +68,7 @@ section "3. Parser and scrape unit tests"
 TESTS=(tests/integration/test_prom_scrape.py tests/integration/test_results_real_log.py
        tests/integration/test_results_prometheus.py tests/integration/test_results_aggregate.py
        tests/integration/test_results_manifest.py tests/integration/test_results_failures.py
-       tests/integration/test_prompt_loader.py)
+       tests/integration/test_prompt_loader.py tests/integration/test_locust_workload.py)
 if python3 -c "import pytest" 2>/dev/null; then
     if out=$(python3 -m pytest -q "${TESTS[@]}" 2>&1); then ok "$(echo "$out" | tail -1)"; else bad "pytest failed:"; echo "$out" | tail -15; fi
 else
@@ -174,7 +174,7 @@ if out=$(./scripts/bench-runner.sh --suite "$SUITE" --dry-run 2>&1); then
 else
     bad "bench-runner dry run failed:"; echo "$out" | tail -8
 fi
-if out=$(./scripts/bench.sh --dry-run --compare --warmup --duration 1m --users 2 --model "$SMOKE_MODEL" 2>&1); then
+if out=$(./scripts/bench.sh --dry-run --compare --warmup --duration 1m --rate 2 --model "$SMOKE_MODEL" 2>&1); then
     ok "bench.sh --dry-run accepts the flags"
 else
     if echo "$out" | grep -qi 'unknown option'; then bad "bench.sh rejected a flag: $(echo "$out" | grep -i 'unknown option')"; else warn "bench.sh --dry-run stopped at a pre-flight (expected off-GPU): $(echo "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '✗|Error|error' | head -1)"; fi
@@ -182,13 +182,13 @@ fi
 
 # -----------------------------------------------------------------------------
 if [[ "$SMOKE" = true ]]; then
-    section "8. Smoke A/B through the real pipeline (1m/arm, 2 users, 2 repeats, $SMOKE_MODEL)"
+    section "8. Smoke A/B through the real pipeline (1m/arm, 2 requests/s, 2 repeats, $SMOKE_MODEL)"
     if [[ $FAIL -gt 0 ]]; then
         bad "skipping smoke run: $FAIL static check(s) failed above"
     else
         rm -rf "$SMOKE_OUT"; mkdir -p "$SMOKE_OUT"
         SMOKE_RUNS="$SMOKE_OUT/smoke.runs"
-        echo "--compare --warmup --duration 1m --users 2 --spawn-rate 2 --model $SMOKE_MODEL" > "$SMOKE_RUNS"
+        echo "--compare --warmup --duration 1m --rate 2 --model $SMOKE_MODEL" > "$SMOKE_RUNS"
         echo "  running: bench-runner.sh --suite custom --file $SMOKE_RUNS --repeat 2 --pause 5 --output-dir $SMOKE_OUT"
         if ./scripts/bench-runner.sh --suite custom --file "$SMOKE_RUNS" --repeat 2 --pause 5 --output-dir "$SMOKE_OUT" > "$SMOKE_OUT/runner_stdout.log" 2>&1; then
             ok "runner exit 0"

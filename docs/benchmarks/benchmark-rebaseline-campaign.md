@@ -1,5 +1,9 @@
 # 50-Prefix Re-Baseline Campaign — Runbook
 
+> **Historical.** For figures to quote, run `./scripts/bench-runner.sh` (suite `headline`) instead: this
+> campaign's "round-robin" arm was random routing, and nearly all of its requests were copies.
+> [Details](../../.dev-context/benchmark-validity-audit-2027-01-02.md).
+
 **Goal:** produce the first **citable** prefix-aware-vs-round-robin headline under the
 representative (50-prefix) workload, on current shipped defaults, with variance stats — and
 decide whether the raised load-aware thresholds should become the default. This fills the

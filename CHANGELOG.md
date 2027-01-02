@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Nothing in the server changed.
+
+### Benchmark tooling
+
+- **The published comparisons with "round-robin" were against random routing,** which is what the server's
+  `round_robin` mode does. Most of the P99 gain over it is load balancing. Nearly every benchmark request
+  was also a copy of an earlier one. The README and the results page now say so, and no longer present the
+  higher requests/s as extra capacity. The figures themselves are unchanged until they are measured again.
+  See `.dev-context/benchmark-validity-audit-2027-01-02.md`.
+- **New default suite, `bench-runner.sh --suite headline`:** requests at given times (the same in both arms), a
+  question of its own in each, popular and rare prefixes, and two real baselines. The older suites keep
+  their workload.
+- **`bench.sh`:** the baseline of `--compare` is now `least_loaded`. New: `--baseline-mode direct` (round
+  robin over the vLLM backends, without Ranvier), `--rate`, `--question-tokens`, `--prefix-skew`, `--seed` and
+  `--ranvier-nodes`. The warm-up is 2 minutes at the run's own load. To get the old behavior, pass
+  `--baseline-mode random --question-tokens 0`.
+- **Three repeats with the same sign no longer make a result "reliable".** Chance alone gives that one time
+  in four, so the change must also be larger than the noise. Lost requests now count as the slowest ones,
+  and the reports show the mean TTFT and the time of the whole reply.
+
 ## [2.6.1] - 2027-01-01
 
 One fix: requests of more than about 16 KB (roughly 4,000 tokens) no longer fail when the backend has

@@ -12,6 +12,16 @@ routing config). When a default changes, prior entries move to
 >
 > **They also count failed requests as very fast answers.** See
 > [the correction](#correction-of-december-2026-failed-requests) before you quote a figure.
+>
+> **They overstate what prefix routing gains on real traffic** (found in January 2027). Wherever this page
+> says "round-robin", read **random**: that is what the server's `round_robin` mode does, and random queues
+> collide, so most of the P99 gain over it is load balancing. Nearly every request was a copy of an earlier
+> one, all prefixes were equally popular, and the throughput gains only restate the latency. The rows against
+> `least_loaded` are the fairest ones.
+> [What was found, and what changed](../../.dev-context/benchmark-validity-audit-2027-01-02.md).
+>
+> Until new figures exist, this page is the record of October 2026, not a forecast. They will come from
+> `bench-runner.sh --suite headline`.
 
 ## Current defaults (the workload these numbers must be measured under)
 
@@ -1407,8 +1417,8 @@ now shows were measured in an eviction regime.
   `bench.sh` refuses it without `--hash-strategy jump`.
 - **Four-arm design** (direct-to-vLLM, random, least-loaded without affinity, prefix): the
   least-loaded arm exists since 2.3.0-dev (`--baseline-mode least_loaded`, measured 2026-10-08/09);
-  the no-proxy arm, which measures Ranvier's own cost, still needs a direct-to-vLLM mode in
-  `bench.sh`.
+  the no-proxy arm, which measures Ranvier's own cost and is also a real round robin, since January
+  2027 (`--baseline-mode direct`, not measured yet).
 - **Holder-aware divert** (BACKLOG §27): the eviction-regime and saturation rows say the next
   routing change is a divert that keeps the hit, not a knob. Acceptance: the 50-prefix 20u row
   vs least-loaded (now +23% P99) and the fitted 30u row (now MIXED) turn to improvements without
@@ -1423,5 +1433,6 @@ now shows were measured in an eviction regime.
 Each result must record: commit SHA, full `bench.sh` argv, the effective routing config
 (the run banner), workload knobs (`NUM_LARGE_PREFIXES`, `SHARED_PREFIX_RATIO`, distribution),
 GPU type/count, vLLM version, and — once the P1 machinery lands — median/IQR across repeats.
+Use `--suite headline` for figures to quote: the other suites keep the workload of 2026.
 Do not hand-copy a single run's best number into a headline; that is the failure mode this
 split exists to end.

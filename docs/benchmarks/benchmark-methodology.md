@@ -117,8 +117,8 @@ The `--warmup` flag runs a short preliminary benchmark before the main test:
 
 | Parameter | Value |
 |-----------|-------|
-| Duration | 1 minute |
-| Users | 2 concurrent |
+| Duration | 2 minutes |
+| Load | The run's own (`--rate` or `--users`) |
 | Pause after | 10 seconds |
 
 **What it primes:**
@@ -149,16 +149,32 @@ The `--warmup` flag runs a short preliminary benchmark before the main test:
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `--duration` | 5m | Test duration (e.g., `5m`, `10m`, `1h`) |
-| `--users` | 10 | Concurrent simulated clients |
+| `--users` | 10 | Concurrent simulated clients. With `--rate`: the most requests in flight (default: 20 seconds' worth, at least 50) |
+| `--rate` | off | Start this many requests per second at random times, the same in both arms (open loop, see [Load](#load---rate-or---users)) |
+| `--question-tokens` | 300 | Average size of the text after a shared prefix that no other request has. 0 repeats the same questions, as all runs of 2026 did |
+| `--prefix-skew` | 0 | Zipf exponent of the prefixes' popularity. 0 = all equal, 1 = the n-th gets 1/n of the first one's requests |
+| `--seed` | 42 | Prefixes, questions and start times. `bench-runner.sh` gives each repeat its own |
+| `--ranvier-nodes` | 3 | How many Ranvier nodes get requests. Each balances only its own, so 1 is the strongest `least_loaded` |
 | `--spawn-rate` | 2 | Users to spawn per second at start |
-| `--warmup` | off | Run 1-minute warmup before main test |
-| `--compare` | off | Run both round-robin and prefix modes for A/B comparison |
+| `--warmup` | off | Run a 2-minute warm-up before the main test |
+| `--compare` | off | A/B comparison: the baseline, then prefix routing |
+| `--baseline-mode` | least_loaded | The baseline: `least_loaded`, `direct` (round robin over the backends, without Ranvier), `random` or `hash` |
 | `--prompt-dist` | stress | Prompt size distribution (see below) |
 | `--prefix-ratio` | 0.9 | Ratio of requests sharing prefixes (0.0-1.0) |
 | `--prefix-max-tokens` | 8000 | Maximum prefix size in tokens (increase for longer prefix tests) |
 | `--model` | Llama-3.1-8B | Model to benchmark |
 | `--client-tokenize` | off | Tokenize on client side (see [Client Tokenization](#client-tokenization)) |
 | `--debug` | off | Build with debug symbols for crash investigation |
+
+### Load (`--rate` or `--users`)
+
+**To compare latencies, use `--rate`.** The requests then start at given times, however slow the replies are,
+and both arms get the same load. Waiting for a free user counts as latency. If over 1% of an arm's requests
+started late, the users were the limit, and the aggregate refuses a verdict: lower the rate.
+
+With `--users` alone, each user waits for the reply and then 0.5–2 s. That is a closed loop: a faster arm gets
+more requests, and requests/s = users / (latency + 1.25 s). So a higher figure restates the latency and does
+not show more capacity.
 
 ### Prompt Distribution (`--prompt-dist`)
 
@@ -193,7 +209,7 @@ Controls what **percentage of requests share a common system prompt**:
 - `--prefix-ratio 0.5` → ~67-91% cache hit rate (instance-dependent)
 - `--prefix-ratio 0.7` → ~77-93% cache hit rate (instance-dependent)
 - `--prefix-ratio 0.9` → ~87-98% cache hit rate
-- Round-robin baseline → ~11-13% (1/8 chance with 8 backends)
+- Random baseline → ~11-13% (1/8 chance with 8 backends)
 
 > **Note:** Cache hit rates at lower prefix ratios vary significantly between instances and
 > code versions. The batched route learning optimization (21.1) trades some cache affinity
@@ -388,16 +404,14 @@ With client tokenization, **cache misses also get faster** because the server sk
 
 ### Scenario 2: A/B Comparison (Standard)
 
-**Purpose:** Measure prefix-aware routing improvement over round-robin.
+**Purpose:** Measure what prefix-aware routing adds to load balancing.
 
 ```bash
 ./scripts/bench.sh \
   --model meta-llama/Llama-3.1-8B-Instruct \
-  --compare \
+  --compare --warmup \
   --duration 10m \
-  --users 30 \
-  --prompt-dist stress \
-  --prefix-ratio 0.9
+  --rate 20 --prefix-skew 1
 ```
 
 **A/B fairness.** `--compare` restarts Ranvier per arm and, if `--warmup` is set, warms
@@ -405,12 +419,15 @@ With client tokenization, **cache misses also get faster** because the server sk
 (previously only the first cluster was warmed). Arm order is `--order rr-first` (default) or
 `--order prefix-first`; a fixed order lets thermal drift and cache carry-over always favor one
 side, so `bench-runner.sh --repeat N` **alternates the order across repeats** to cancel that
-bias. The comparison always treats round-robin as the baseline regardless of which arm ran
-first. **Caveat:** only the Ranvier containers restart between arms — the **vLLM KV cache is
-not reset**, so the second arm can start vLLM-warm; per-arm warm-up equalizes the dose, but
-for strict isolation restart vLLM between arms. This is recorded in the compare report header.
+bias. ("rr" stands for the baseline arm, whatever its mode.) Between the arms `bench.sh` also
+empties vLLM's KV cache; the compare report's header says how many backends confirmed it.
 
-**Expected Results (8B model, 8x A100, 08ba984+ post-fix):**
+**Choose the baseline by the claim.** `least_loaded` shows what affinity adds to load balancing.
+`direct` shows what Ranvier as a whole gains or costs compared with a plain round robin. `random`
+is easy to beat at the tail, because random queues collide; all figures of 2026 that say
+"round-robin" are against it, including the ones below.
+
+**Results of early 2026 (8B model, 8x A100, five prefixes, not expected results):**
 
 | Metric | Round-Robin | Prefix-Aware | Notes |
 |--------|-------------|--------------|-------|
@@ -419,7 +436,7 @@ for strict isolation restart vLLM between arms. This is recorded in the compare 
 | Incomplete Rate | 0% | 0% | Fixed by stale connection retry |
 | Throughput | ~44-50 req/s | ~44-47 req/s | ~same for 8B |
 
-**For 13B models, expect larger improvements (especially P99 and throughput):**
+**The same for 13B models:**
 
 | Metric | Round-Robin | Prefix-Aware | Notes |
 |--------|-------------|--------------|-------|
@@ -428,12 +445,13 @@ for strict isolation restart vLLM between arms. This is recorded in the compare 
 | Throughput | ~33-47 req/s | ~34-48 req/s | **+3-23%** higher |
 
 **How to interpret:**
-- **Cache hit rate** improves 4-7x over round-robin — always a significant gain
-- **P99 tail latency** is the strongest win for 13B — -24% to -51% at default prefix ratio
+- **KV hit rate** shows whether affinity works at all
+- **P99 TTFT** decides; P50, P95 and the whole reply's time describe it
+- **"within noise"** in the compare report means that two runs of the same arm differ by as much
 - **Incomplete rate** should be 0% — if you see >1%, check for connection pool issues
 - **Overall TTFT** may look worse for 8B due to small prefix overhead in aggregate
 - Focus on **Large/XLarge buckets** where caching matters most
-- Results are instance-dependent; 13B benefits most under sustained load (30u 30m)
+- Results are instance-dependent
 
 > **A single A/B run is not a result.** Run-to-run variance is the top documented
 > confound (identical back-to-back configs have given P99 −37% vs +31%). Never quote
@@ -451,38 +469,41 @@ Run the whole suite (or a config) N times and aggregate automatically:
 ```bash
 # Each config runs 3x; per-config median/IQR + verdict land in
 # benchmark-reports/aggregates/
-./scripts/bench-runner.sh --suite high --repeat 3
+./scripts/bench-runner.sh --suite headline --repeat 3
 ```
 
-Or aggregate report dirs by hand (e.g. an A/B: prefix arm vs round-robin baseline):
+Or aggregate report dirs by hand (e.g. an A/B: prefix arm vs least-loaded baseline):
 
 ```bash
 ./tests/integration/results_parser.py aggregate \
-  benchmark-reports/*prefix*/ --baseline benchmark-reports/*round_robin*/ \
+  benchmark-reports/2*_prefix/ --baseline benchmark-reports/2*_least_loaded/ \
   --metric p99_ttft_ms --json agg.json
 ```
 
 **How to read the verdict** (the discriminating metric defaults to `p99_ttft_ms`):
 
-- **`IMPROVEMENT` / `REGRESSION: median ±X%`** — the middle 50% (IQR) of the
-  per-repeat %change is entirely on one side of zero. This is a citable result;
-  quote the **median**, not the best run.
-- **`NO RELIABLE EFFECT (IQR spans zero)`** — the effect is within the noise. Report
+- **`CONSISTENT IMPROVEMENT` / `CONSISTENT REGRESSION`** with at least three repeats: all moved
+  the same way, and their mean is larger than noise makes it in 19 of 20 cases. This is a
+  citable result; quote the median and all repeats, not the best run.
+- **`NO RELIABLE EFFECT`** — the repeats disagree, or the change is within the noise. Report
   exactly this; do **not** cherry-pick the favorable run.
+- **`MIXED`** — one repeat went the other way.
+- **`NOT RELIABLE`** — too many requests failed or started late.
 - **`INSUFFICIENT DATA`** — fewer than 2 valid repeats; run more.
-- **Hot-spot flag** — a repeat where the prefix arm's P99 is ≫ round-robin's *at a
-  high cache-hit rate* is the affinity-thrash signature; investigate before trusting
-  the headline (see the history archive's May 2026 investigation).
+- **Hot-spot flag** — a repeat where the prefix arm's P99 is over 1.25 times the baseline's. Look
+  at its requests per backend before trusting the headline.
 
-Pre-registered rule for the re-baseline campaign: **report median-of-3; if the IQR
-spans zero on the discriminating metric, the verdict is "no reliable effect."**
+The noise of a P99's change is about 7% from repeat to repeat (October 2026). So three repeats
+find a true change of 15% in about 9 of 10 cases, and one of 10% in about half. Until January
+2027 three repeats with the same sign were enough; without any effect that happens one time in
+four. Decide on the metric **before** the run. The other ones are there to explain the verdict.
 
 **Run manifests (comparability guard).** `bench.sh` writes a `manifest.json` into every
 report dir recording the commit, argv, effective routing config, workload knobs, hardware,
 and vLLM version — so a run is self-describing instead of reconstructed from log prose. When
 `results_parser.py compare` / `aggregate` are asked to combine runs whose **workload knobs**
 differ (e.g. a baseline captured at 20 users vs a treatment at 30), they print a loud
-`WORKLOAD MISMATCH` warning listing the differing knobs. Runs without a manifest (predating
+`WORKLOAD MISMATCH` warning listing the differing knobs. Only the seed may differ from repeat to repeat. Runs without a manifest (predating
 this) are noted but not blocked. Always stamp a citable number with its manifest.
 
 ---
@@ -709,8 +730,8 @@ Expected XLarge TTFT improvement: 50-60%+.
 ## Failed Requests
 
 `bench.sh` marks an arm `FAILED` and stops when more than 1% of its requests failed or stayed incomplete
-(`--max-bad-rate PCT`). Latency percentiles leave such requests out, so arms with many of them can't be
-compared. Each arm's `benchmark.log` ends with the reasons, and the comparison also shows Ranvier's own
+(`--max-bad-rate PCT`). In the percentiles they rank as the slowest requests (until January 2027 they were
+left out). Each arm's `benchmark.log` ends with the reasons, and the comparison also shows Ranvier's own
 count (`http_requests_failed`). `results_parser.py` refuses arms that are marked `FAILED`.
 
 ---
@@ -768,8 +789,8 @@ grep "Cache" benchmark-reports/*/benchmark.log
 
 # 4. Compare A/B results (if --compare was used)
 ./tests/integration/results_parser.py compare \
-  benchmark-reports/*round_robin*/benchmark.log \
-  benchmark-reports/*prefix*/benchmark.log
+  benchmark-reports/2*_least_loaded/benchmark.log \
+  benchmark-reports/2*_prefix/benchmark.log
 ```
 
 ---
@@ -902,7 +923,7 @@ ROUTING MODE MISMATCH DETECTED!
 
 > **Note:** `round_robin` is treated as an alias of `random` on both sides (the server maps it
 > internally and reports the canonical `random`; the locustfile normalizes it too). So a
-> baseline arm labelled `round_robin` — as `bench.sh --compare` names it — does **not** trip
+> baseline arm labelled `round_robin` does **not** trip
 > this warning against a server reporting `random`. Only a genuine mode difference (e.g.
 > `random` vs `prefix`, as above) fires it.
 
@@ -912,7 +933,7 @@ ROUTING MODE MISMATCH DETECTED!
 export BENCHMARK_MODE=prefix
 export RANVIER_ROUTING_MODE=prefix
 
-# For random/round-robin baseline:
+# For the random baseline:
 export BENCHMARK_MODE=random
 export RANVIER_ROUTING_MODE=random
 ```
